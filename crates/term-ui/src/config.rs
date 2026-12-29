@@ -437,10 +437,10 @@ pub struct KeysConfig {
     pub new_workspace: Option<StringOrList>,
     #[serde(default)]
     pub toggle_keep: Option<StringOrList>,
-    #[serde(default)]
-    pub jarvis_takeover: Option<StringOrList>,
-    #[serde(default)]
-    pub jarvis_release: Option<StringOrList>,
+    #[serde(default, alias = "jarvis_takeover")]
+    pub takeover: Option<StringOrList>,
+    #[serde(default, alias = "jarvis_release")]
+    pub release: Option<StringOrList>,
     #[serde(default)]
     pub help: Option<StringOrList>,
     #[serde(default)]

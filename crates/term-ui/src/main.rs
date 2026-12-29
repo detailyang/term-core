@@ -7,9 +7,9 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
 use term_ui::app::App;
+use term_ui::bus::{BusBridge, BusConfig};
 use term_ui::client::{TermCoreClient, connect_or_start_core, is_stale_holder_error, resolve_core_bin, restart_core};
 use term_ui::config::Config;
-use term_ui::jarvis::{JarvisBridge, JarvisConfig, normalize_server_url, read_token};
 use term_ui::render::{RenderOutput, TerminalGuard, render};
 
 #[derive(Parser, Debug)]
@@ -30,18 +30,9 @@ struct Cli {
     /// Start with the sidebar collapsed.
     #[arg(long)]
     no_sidebar: bool,
-    /// Jarvis server URL (falls back to JARVIS_SERVER).
-    #[arg(long, value_name = "URL")]
-    jarvis_server: Option<String>,
-    /// Path to Jarvis human.token file (falls back to JARVIS_TOKEN_FILE).
+    /// Local Bus Unix socket path for registering with a runner/broker (falls back to TERM_BUS_SOCKET).
     #[arg(long, value_name = "PATH")]
-    jarvis_token_file: Option<PathBuf>,
-    /// Path to a PEM CA certificate for verifying a self-signed Jarvis server (falls back to JARVIS_CA_CERT).
-    #[arg(long, value_name = "PATH")]
-    jarvis_ca: Option<PathBuf>,
-    /// Allow plain ws:// off loopback (falls back to JARVIS_ALLOW_INSECURE=1).
-    #[arg(long)]
-    jarvis_allow_insecure: bool,
+    bus: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -62,34 +53,13 @@ fn format_rpc(error: term_core::rpc::RpcError) -> String {
     }
 }
 
-fn env_allow_insecure() -> bool {
-    std::env::var("JARVIS_ALLOW_INSECURE").is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
-}
-
-fn resolve_jarvis_config(cli: &Cli) -> Result<Option<JarvisConfig>, String> {
-    let server = cli
-        .jarvis_server
-        .clone()
-        .or_else(|| std::env::var("JARVIS_SERVER").ok())
-        .map(|server| server.trim().to_string())
-        .filter(|server| !server.is_empty());
-    let Some(server) = server else {
-        return Ok(None);
-    };
-    let token_file = cli.jarvis_token_file.clone().or_else(|| std::env::var_os("JARVIS_TOKEN_FILE").map(PathBuf::from));
-    let Some(token_file) = token_file else {
-        return Err(format!("Jarvis server {server} requires --jarvis-token-file or JARVIS_TOKEN_FILE"));
-    };
-    let token = read_token(&token_file)?;
-    let ca_cert = cli.jarvis_ca.clone().or_else(|| std::env::var_os("JARVIS_CA_CERT").map(PathBuf::from));
-    let allow_insecure = cli.jarvis_allow_insecure || env_allow_insecure();
-    let server = normalize_server_url(&server, allow_insecure)?;
-    Ok(Some(JarvisConfig { server, token, allow_insecure, ca_cert }))
-}
-
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
-    let jarvis_config = resolve_jarvis_config(&cli)?;
+    let bus_socket = cli
+        .bus
+        .clone()
+        .or_else(|| std::env::var_os("TERM_BUS_SOCKET").map(PathBuf::from))
+        .filter(|path| !path.as_os_str().is_empty());
     let config = Config::load(cli.config.as_deref())?;
     if let Some(socket) = cli.socket {
         // SAFETY: this runs before any threads are spawned (or the terminal is touched).
@@ -125,10 +95,10 @@ fn run() -> Result<(), String> {
             Err(error) => return Err(error),
         }
     };
-    if let Some(config) = jarvis_config {
-        let (jarvis_tx, jarvis_rx) = mpsc::channel();
-        let bridge = JarvisBridge::start(config, jarvis_tx)?;
-        app = app.with_jarvis(bridge, jarvis_rx);
+    if let Some(socket) = bus_socket {
+        let (bus_tx, bus_rx) = mpsc::channel();
+        let bridge = BusBridge::start(BusConfig::new(socket), bus_tx)?;
+        app = app.with_bus(bridge, bus_rx);
     }
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))
@@ -146,7 +116,7 @@ fn run() -> Result<(), String> {
 fn event_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App) -> Result<(), String> {
     while !app.should_quit {
         app.drain_events();
-        app.drain_jarvis_events();
+        app.drain_bus_events();
         app.tick();
         if app.dirty {
             let mut output = RenderOutput::default();

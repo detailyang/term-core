@@ -1,9 +1,9 @@
 //! UI application state, core-event handling and keybindings.
 
+use crate::bus::{BusBridge, BusEvent, LockInfo};
 use crate::client::{CoreEvent, TermCoreClient, TerminalMeta};
 use crate::config::{Config, expand_command};
 use crate::input::{KeyAction, encode_key, encode_paste, is_release};
-use crate::jarvis::{JarvisBridge, JarvisEvent, LockInfo};
 use crate::layout::{
     Axis, Direction, LayoutState, Tab, Workspace, pane_rects, pane_rects_with_gaps, workspace_name_for_cwd,
 };
@@ -27,8 +27,8 @@ pub enum InputLockAction {
     BlockedByOther(String),
 }
 
-/// Decide what a human keystroke should do against a Jarvis session lock.
-pub fn on_jarvis_input_decision(lock: Option<&LockInfo>, me: Option<&str>, inflight: bool) -> InputLockAction {
+/// Decide what a human keystroke should do against a managed session lock.
+pub fn on_lock_input_decision(lock: Option<&LockInfo>, me: Option<&str>, inflight: bool) -> InputLockAction {
     let Some(lock) = lock else {
         return InputLockAction::Allow;
     };
@@ -270,11 +270,11 @@ pub struct App {
     pub exit_error: Option<String>,
     pub dirty: bool,
     pub last_render: RenderOutput,
-    pub jarvis: Option<JarvisBridge>,
-    jarvis_events: Option<Receiver<JarvisEvent>>,
-    pub jarvis_connected: bool,
-    pub jarvis_me: Option<String>,
-    pub jarvis_locks: HashMap<String, LockInfo>,
+    pub bus: Option<BusBridge>,
+    bus_events: Option<Receiver<BusEvent>>,
+    pub bus_connected: bool,
+    pub bus_me: Option<String>,
+    pub session_locks: HashMap<String, LockInfo>,
     pub takeover_inflight: HashSet<String>,
     pub notice: Option<(String, Instant)>,
     layout_dirty: bool,
@@ -324,11 +324,11 @@ impl App {
             exit_error: None,
             dirty: true,
             last_render: RenderOutput::default(),
-            jarvis: None,
-            jarvis_events: None,
-            jarvis_connected: false,
-            jarvis_me: None,
-            jarvis_locks: HashMap::new(),
+            bus: None,
+            bus_events: None,
+            bus_connected: false,
+            bus_me: None,
+            session_locks: HashMap::new(),
             takeover_inflight: HashSet::new(),
             notice: None,
             layout_dirty: false,
@@ -341,25 +341,30 @@ impl App {
         Ok(app)
     }
 
-    pub fn with_jarvis(mut self, bridge: JarvisBridge, events: Receiver<JarvisEvent>) -> Self {
-        self.jarvis = Some(bridge);
-        self.jarvis_events = Some(events);
-        self.jarvis_connected = false;
+    pub fn with_bus(mut self, bridge: BusBridge, events: Receiver<BusEvent>) -> Self {
+        self.bus = Some(bridge);
+        self.bus_events = Some(events);
+        self.bus_connected = false;
         self.dirty = true;
         self
     }
 
-    pub fn jarvis_session_for(&self, terminal_addr: &str) -> Option<&str> {
+    pub fn managed_session_for(&self, terminal_addr: &str) -> Option<&str> {
         self.terminals
             .get(terminal_addr)
-            .and_then(|meta| meta.labels.get("jarvis_session"))
+            .and_then(|meta| {
+                meta.labels
+                    .get("session_id")
+                    .filter(|session| !session.is_empty())
+                    .or_else(|| meta.labels.get("jarvis_session"))
+            })
             .map(String::as_str)
             .filter(|session| !session.is_empty())
     }
 
-    fn focused_jarvis_session(&self) -> Option<String> {
+    fn focused_managed_session(&self) -> Option<String> {
         let terminal = self.layout.focused_terminal()?;
-        self.jarvis_session_for(terminal).map(str::to_string)
+        self.managed_session_for(terminal).map(str::to_string)
     }
 
     fn set_notice(&mut self, text: impl Into<String>) {
@@ -375,23 +380,23 @@ impl App {
         self.dirty = true;
     }
 
-    fn jarvis_input_allowed(&mut self, channel: u32) -> bool {
-        if self.jarvis.is_none() {
+    fn lock_input_allowed(&mut self, channel: u32) -> bool {
+        if self.bus.is_none() || !self.bus_connected {
             return true;
         }
         let Some(terminal) = self.channels.iter().find_map(|(terminal, &ch)| (ch == channel).then(|| terminal.clone()))
         else {
             return true;
         };
-        let Some(session_id) = self.jarvis_session_for(&terminal).map(str::to_string) else {
+        let Some(session_id) = self.managed_session_for(&terminal).map(str::to_string) else {
             return true;
         };
-        let lock = self.jarvis_locks.get(&session_id).cloned();
+        let lock = self.session_locks.get(&session_id).cloned();
         let inflight = self.takeover_inflight.contains(&session_id);
-        match on_jarvis_input_decision(lock.as_ref(), self.jarvis_me.as_deref(), inflight) {
+        match on_lock_input_decision(lock.as_ref(), self.bus_me.as_deref(), inflight) {
             InputLockAction::Allow => true,
             InputLockAction::AutoTakeover => {
-                if let Some(bridge) = &self.jarvis {
+                if let Some(bridge) = &self.bus {
                     bridge.takeover(session_id.clone(), false);
                 }
                 self.takeover_inflight.insert(session_id);
@@ -399,41 +404,40 @@ impl App {
                 true
             }
             InputLockAction::BlockedByOther(holder) => {
-                self.set_notice(format!("Locked by {holder} — press ^B T to force takeover"));
+                self.set_notice(format!("Locked by {holder} — press prefix+T to force takeover"));
                 false
             }
         }
     }
 
-    fn jarvis_takeover(&mut self) {
-        let Some(session_id) = self.focused_jarvis_session() else {
+    fn takeover(&mut self) {
+        let Some(session_id) = self.focused_managed_session() else {
             return;
         };
-        let lock = self.jarvis_locks.get(&session_id);
-        let force = lock.is_some_and(|lock| {
-            lock.state == "HUMAN_LOCKED" && self.jarvis_me.as_deref() != Some(lock.holder.as_str())
-        });
-        if let Some(bridge) = &self.jarvis {
+        let lock = self.session_locks.get(&session_id);
+        let force = lock
+            .is_some_and(|lock| lock.state == "HUMAN_LOCKED" && self.bus_me.as_deref() != Some(lock.holder.as_str()));
+        if let Some(bridge) = &self.bus {
             bridge.takeover(session_id.clone(), force);
             self.takeover_inflight.insert(session_id);
             self.set_notice(if force { "Forcing takeover…" } else { "Taking over…" });
         }
     }
 
-    fn jarvis_release(&mut self) {
-        let Some(session_id) = self.focused_jarvis_session() else {
+    fn release(&mut self) {
+        let Some(session_id) = self.focused_managed_session() else {
             return;
         };
-        if let Some(bridge) = &self.jarvis {
+        if let Some(bridge) = &self.bus {
             bridge.release(session_id.clone());
             self.takeover_inflight.remove(&session_id);
             self.set_notice("Handed back to assistant");
         }
     }
 
-    /// Drain pending Jarvis bridge events and apply them.
-    pub fn drain_jarvis_events(&mut self) -> bool {
-        let Some(rx) = &self.jarvis_events else {
+    /// Drain pending Local Bus events and apply them.
+    pub fn drain_bus_events(&mut self) -> bool {
+        let Some(rx) = &self.bus_events else {
             return false;
         };
         let mut events = Vec::new();
@@ -442,27 +446,27 @@ impl App {
         }
         let any = !events.is_empty();
         for event in events {
-            self.handle_jarvis_event(event);
+            self.handle_bus_event(event);
         }
         any
     }
 
-    fn handle_jarvis_event(&mut self, event: JarvisEvent) {
+    fn handle_bus_event(&mut self, event: BusEvent) {
         self.dirty = true;
         match event {
-            JarvisEvent::Connected(connected) => {
-                self.jarvis_connected = connected;
+            BusEvent::Connected(connected) => {
+                self.bus_connected = connected;
                 if !connected {
                     self.takeover_inflight.clear();
                 }
             }
-            JarvisEvent::Locks(locks) => {
-                self.jarvis_locks = locks;
+            BusEvent::Locks(locks) => {
+                self.session_locks = locks;
                 let keep: HashSet<String> = self
                     .takeover_inflight
                     .iter()
                     .filter(|session_id| {
-                        self.jarvis_locks.get(*session_id).is_some_and(|lock| {
+                        self.session_locks.get(*session_id).is_some_and(|lock| {
                             matches!(lock.state.as_str(), "ASSISTANT_DRIVEN" | "WAITING_HUMAN" | "RE_OBSERVING")
                         })
                     })
@@ -470,14 +474,14 @@ impl App {
                     .collect();
                 self.takeover_inflight = keep;
             }
-            JarvisEvent::Identity(identity) => {
-                self.jarvis_me = Some(identity);
+            BusEvent::Identity(identity) => {
+                self.bus_me = Some(identity);
             }
-            JarvisEvent::LockUpdated { session_id, lock } => {
-                self.jarvis_locks.insert(session_id.clone(), lock);
+            BusEvent::LockUpdated { session_id, lock } => {
+                self.session_locks.insert(session_id.clone(), lock);
                 self.takeover_inflight.remove(&session_id);
             }
-            JarvisEvent::Notice(message) => {
+            BusEvent::Notice(message) => {
                 if message.starts_with("Locked by ") {
                     self.takeover_inflight.clear();
                 }
@@ -824,7 +828,7 @@ impl App {
         }
         if let Some(bytes) = encode_key(&key)
             && let Some(channel) = self.focused_channel
-            && self.jarvis_input_allowed(channel)
+            && self.lock_input_allowed(channel)
         {
             self.client.send_input(channel, &bytes);
         }
@@ -868,8 +872,8 @@ impl App {
             KeyAction::SwitchTab(index) => self.switch_tab(index.saturating_sub(1)),
             KeyAction::NewWorkspace => self.new_workspace()?,
             KeyAction::ToggleKeep => self.toggle_keep()?,
-            KeyAction::JarvisTakeover => self.jarvis_takeover(),
-            KeyAction::JarvisRelease => self.jarvis_release(),
+            KeyAction::Takeover => self.takeover(),
+            KeyAction::Release => self.release(),
             KeyAction::Help => {
                 self.show_help = !self.show_help;
                 self.dirty = true;
@@ -1390,7 +1394,7 @@ impl App {
         let Some(channel) = self.focused_channel else {
             return;
         };
-        if !self.jarvis_input_allowed(channel) {
+        if !self.lock_input_allowed(channel) {
             return;
         }
         let bracketed = self.panes.get(&channel).is_some_and(|pane| pane.parser.screen().bracketed_paste());
@@ -1491,10 +1495,10 @@ impl App {
             show_help: self.show_help,
             status: self.status_message.as_deref(),
             notice: self.notice.as_ref().map(|(text, _)| text.as_str()),
-            jarvis_configured: self.jarvis.is_some(),
-            jarvis_connected: self.jarvis_connected,
-            jarvis_me: self.jarvis_me.as_deref(),
-            jarvis_locks: &self.jarvis_locks,
+            bus_configured: self.bus.is_some(),
+            bus_connected: self.bus_connected,
+            bus_me: self.bus_me.as_deref(),
+            session_locks: &self.session_locks,
             config: &self.config,
             clock: &self.clock,
             zoomed: self.zoomed,
@@ -1508,8 +1512,8 @@ impl App {
     /// Terminals stay alive in `term-core`.
     pub fn detach(&mut self) {
         self.maybe_persist();
-        self.jarvis = None;
-        self.jarvis_events = None;
+        self.bus = None;
+        self.bus_events = None;
         let channels: Vec<u32> = self.channels.values().copied().collect();
         for channel in channels {
             self.client.detach_channel(channel);
@@ -1531,26 +1535,26 @@ mod tests {
     }
 
     #[test]
-    fn jarvis_input_decisions_cover_lock_states_and_inflight() {
-        assert_eq!(on_jarvis_input_decision(None, None, false), InputLockAction::Allow);
+    fn lock_input_decisions_cover_lock_states_and_inflight() {
+        assert_eq!(on_lock_input_decision(None, None, false), InputLockAction::Allow);
         let driven = lock("ASSISTANT_DRIVEN", "");
-        assert_eq!(on_jarvis_input_decision(Some(&driven), None, false), InputLockAction::AutoTakeover);
-        assert_eq!(on_jarvis_input_decision(Some(&driven), None, true), InputLockAction::Allow);
+        assert_eq!(on_lock_input_decision(Some(&driven), None, false), InputLockAction::AutoTakeover);
+        assert_eq!(on_lock_input_decision(Some(&driven), None, true), InputLockAction::Allow);
         let waiting = lock("WAITING_HUMAN", "");
-        assert_eq!(on_jarvis_input_decision(Some(&waiting), Some("human:me"), false), InputLockAction::AutoTakeover);
-        assert_eq!(on_jarvis_input_decision(Some(&waiting), Some("human:me"), true), InputLockAction::Allow);
+        assert_eq!(on_lock_input_decision(Some(&waiting), Some("human:me"), false), InputLockAction::AutoTakeover);
+        assert_eq!(on_lock_input_decision(Some(&waiting), Some("human:me"), true), InputLockAction::Allow);
         let mine = lock("HUMAN_LOCKED", "human:me");
-        assert_eq!(on_jarvis_input_decision(Some(&mine), Some("human:me"), false), InputLockAction::Allow);
-        assert_eq!(on_jarvis_input_decision(Some(&mine), None, false), InputLockAction::AutoTakeover);
+        assert_eq!(on_lock_input_decision(Some(&mine), Some("human:me"), false), InputLockAction::Allow);
+        assert_eq!(on_lock_input_decision(Some(&mine), None, false), InputLockAction::AutoTakeover);
         let theirs = lock("HUMAN_LOCKED", "human:alice");
         assert_eq!(
-            on_jarvis_input_decision(Some(&theirs), Some("human:me"), false),
+            on_lock_input_decision(Some(&theirs), Some("human:me"), false),
             InputLockAction::BlockedByOther("human:alice".into())
         );
-        assert_eq!(on_jarvis_input_decision(Some(&theirs), None, false), InputLockAction::AutoTakeover);
-        assert_eq!(on_jarvis_input_decision(Some(&theirs), None, true), InputLockAction::Allow);
+        assert_eq!(on_lock_input_decision(Some(&theirs), None, false), InputLockAction::AutoTakeover);
+        assert_eq!(on_lock_input_decision(Some(&theirs), None, true), InputLockAction::Allow);
         let observing = lock("RE_OBSERVING", "human:me");
-        assert_eq!(on_jarvis_input_decision(Some(&observing), None, false), InputLockAction::AutoTakeover);
+        assert_eq!(on_lock_input_decision(Some(&observing), None, false), InputLockAction::AutoTakeover);
     }
 
     #[test]

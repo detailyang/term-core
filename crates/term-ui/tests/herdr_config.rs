@@ -297,13 +297,13 @@ fn parses_real_herdr_config_and_matches_every_keybinding_and_color() {
     assert_eq!(global(KeyCode::Char('1'), KeyModifiers::CONTROL), Some(KeyAction::SwitchWorkspace(1)));
     assert_eq!(global(KeyCode::Char('9'), KeyModifiers::CONTROL), Some(KeyAction::SwitchWorkspace(9)));
     assert_eq!(prefix(KeyCode::Char('o'), KeyModifiers::NONE), Some(KeyAction::Command(0)));
-    assert_eq!(prefix(KeyCode::Char('T'), KeyModifiers::SHIFT), Some(KeyAction::JarvisTakeover));
-    assert_eq!(prefix(KeyCode::Char('u'), KeyModifiers::NONE), Some(KeyAction::JarvisRelease));
+    assert_eq!(prefix(KeyCode::Char('T'), KeyModifiers::SHIFT), Some(KeyAction::Takeover));
+    assert_eq!(prefix(KeyCode::Char('u'), KeyModifiers::NONE), Some(KeyAction::Release));
     assert_eq!(prefix(KeyCode::Char('?'), KeyModifiers::SHIFT), Some(KeyAction::Help));
     assert_ne!(
         prefix(KeyCode::Char('R'), KeyModifiers::SHIFT),
-        Some(KeyAction::JarvisRelease),
-        "Herdr resize_mode prefix+shift+r must not collide with Jarvis release"
+        Some(KeyAction::Release),
+        "Herdr resize_mode prefix+shift+r must not collide with session release"
     );
 }
 
@@ -338,10 +338,10 @@ fn renders_real_herdr_config_as_borderless_light_theme() {
         show_help: false,
         status: None,
         notice: None,
-        jarvis_configured: false,
-        jarvis_connected: false,
-        jarvis_me: None,
-        jarvis_locks: &locks,
+        bus_configured: false,
+        bus_connected: false,
+        bus_me: None,
+        session_locks: &locks,
         config: &config,
         clock: "12:34:56",
         zoomed: false,
@@ -448,10 +448,10 @@ fn renders_real_herdr_config_as_borderless_light_theme() {
         show_help: false,
         status: None,
         notice: None,
-        jarvis_configured: false,
-        jarvis_connected: false,
-        jarvis_me: None,
-        jarvis_locks: &locks,
+        bus_configured: false,
+        bus_connected: false,
+        bus_me: None,
+        session_locks: &locks,
         config: &config,
         clock: "12:34:56",
         zoomed: false,

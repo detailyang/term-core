@@ -2,9 +2,9 @@
 //! terminal raw-mode guard.
 
 use crate::app::{ContextMenuState, RenameState, WorkspacePickerState};
+use crate::bus::{LockInfo, plain_holder};
 use crate::client::TerminalMeta;
 use crate::config::{Config, ThemePalette};
-use crate::jarvis::{LockInfo, plain_holder};
 use crate::layout::{Axis, LayoutState, Node, PaneDivider, pane_dividers, pane_rects, pane_rects_with_gaps};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -66,10 +66,10 @@ pub struct RenderModel<'a> {
     pub show_help: bool,
     pub status: Option<&'a str>,
     pub notice: Option<&'a str>,
-    pub jarvis_configured: bool,
-    pub jarvis_connected: bool,
-    pub jarvis_me: Option<&'a str>,
-    pub jarvis_locks: &'a HashMap<String, LockInfo>,
+    pub bus_configured: bool,
+    pub bus_connected: bool,
+    pub bus_me: Option<&'a str>,
+    pub session_locks: &'a HashMap<String, LockInfo>,
     pub config: &'a Config,
     pub clock: &'a str,
     pub zoomed: bool,
@@ -213,25 +213,32 @@ fn render_screen(frame: &mut Frame, state: &PaneState, area: Rect, theme: &Theme
     }
 }
 
-fn jarvis_session_label(meta: Option<&TerminalMeta>) -> Option<&str> {
-    meta.and_then(|meta| meta.labels.get("jarvis_session")).map(String::as_str).filter(|session| !session.is_empty())
+fn managed_session_label(meta: Option<&TerminalMeta>) -> Option<&str> {
+    meta.and_then(|meta| {
+        meta.labels
+            .get("session_id")
+            .filter(|session| !session.is_empty())
+            .or_else(|| meta.labels.get("jarvis_session"))
+    })
+    .map(String::as_str)
+    .filter(|session| !session.is_empty())
 }
 
-fn jarvis_pill(meta: Option<&TerminalMeta>, model: &RenderModel<'_>) -> Option<(String, Color)> {
+fn session_lock_pill(meta: Option<&TerminalMeta>, model: &RenderModel<'_>) -> Option<(String, Color)> {
     let theme = &model.config.theme;
-    let session = jarvis_session_label(meta)?;
-    if !model.jarvis_configured {
-        return Some(("[jarvis]".to_string(), theme.amber));
+    let session = managed_session_label(meta)?;
+    if !model.bus_configured {
+        return Some(("[managed]".to_string(), theme.amber));
     }
-    if !model.jarvis_connected {
-        return Some(("[jarvis:offline]".to_string(), theme.muted));
+    if !model.bus_connected {
+        return Some(("[bus:offline]".to_string(), theme.muted));
     }
-    let Some(lock) = model.jarvis_locks.get(session) else {
-        return Some(("[jarvis]".to_string(), theme.amber));
+    let Some(lock) = model.session_locks.get(session) else {
+        return Some(("[managed]".to_string(), theme.amber));
     };
     let (label, color) = match lock.state.as_str() {
         "HUMAN_LOCKED" => {
-            if model.jarvis_me.is_none_or(|me| me == lock.holder) {
+            if model.bus_me.is_none_or(|me| me == lock.holder) {
                 ("[yours]".to_string(), theme.accent)
             } else {
                 (format!("[locked:{}]", plain_holder(&lock.holder)), theme.teal)
@@ -240,7 +247,7 @@ fn jarvis_pill(meta: Option<&TerminalMeta>, model: &RenderModel<'_>) -> Option<(
         "WAITING_HUMAN" => ("[needs you]".to_string(), theme.amber),
         "ASSISTANT_DRIVEN" => ("[ai]".to_string(), theme.green),
         "RE_OBSERVING" => ("[handing back]".to_string(), theme.muted),
-        _ => ("[jarvis]".to_string(), theme.amber),
+        _ => ("[managed]".to_string(), theme.amber),
     };
     Some((label, color))
 }
@@ -249,7 +256,7 @@ fn pane_title_line<'a>(
     address: &str,
     meta: Option<&TerminalMeta>,
     focused: bool,
-    jarvis: Option<(String, Color)>,
+    session_lock: Option<(String, Color)>,
     theme: &ThemePalette,
 ) -> Line<'a> {
     let addr_style = Style::default()
@@ -260,7 +267,7 @@ fn pane_title_line<'a>(
     if let Some(meta) = meta {
         spans.push(Span::styled(" · ", Style::default().fg(theme.border).bg(theme.bar_bg)));
         spans.push(Span::styled(meta.display_label(), Style::default().fg(theme.fg).bg(theme.bar_bg)));
-        if let Some((label, color)) = jarvis {
+        if let Some((label, color)) = session_lock {
             spans.push(Span::styled(format!(" · {label}"), Style::default().fg(color).bg(theme.bar_bg)));
         }
         if meta.keep {
@@ -331,7 +338,7 @@ fn render_pane(
     let title_area = Rect::new(inner.x, inner.y, inner.width, 1);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bar_bg)), title_area);
     let meta = model.terminals.get(terminal);
-    let pill = jarvis_pill(meta, model);
+    let pill = session_lock_pill(meta, model);
     let title = pane_title_line(terminal, meta, focused, pill, theme);
     frame.render_widget(Paragraph::new(title).style(Style::default().bg(theme.bar_bg)), title_area);
 
@@ -620,7 +627,7 @@ fn render_sidebar(frame: &mut Frame, model: &RenderModel<'_>, area: Rect, output
             let is_active = ti == workspace.active_tab;
             let row_bg = if is_active { theme.selection_bg } else { theme.sidebar_bg };
             let meta = model.terminals.get(&tab.focused);
-            let pill = jarvis_pill(meta, model);
+            let pill = session_lock_pill(meta, model);
             let pill_width = pill.as_ref().map(|(text, _)| text.chars().count() + 1).unwrap_or(0);
             let connector = if is_last { " └─ " } else { " ├─ " };
             let (dot, dot_color) = tab_status_dot(meta, is_active, theme);
@@ -823,7 +830,7 @@ fn render_help(frame: &mut Frame, model: &RenderModel<'_>, area: Rect) {
         Line::from("  b          toggle sidebar"),
         Line::from("  z          zoom focused pane"),
         Line::from("  K          toggle terminal keep"),
-        Line::from("  T takeover  R release   Jarvis lock control"),
+        Line::from("  T takeover  R release   Session lock control"),
         Line::from("  x          kill focused terminal and close pane"),
         Line::from("  r          reload config"),
         Line::from("  d  /  q    detach (terminals keep running)"),
@@ -1087,10 +1094,10 @@ mod tests {
             show_help: false,
             status: None,
             notice: None,
-            jarvis_configured: false,
-            jarvis_connected: false,
-            jarvis_me: None,
-            jarvis_locks: locks,
+            bus_configured: false,
+            bus_connected: false,
+            bus_me: None,
+            session_locks: locks,
             config,
             clock: "12:34:56",
             zoomed: false,
@@ -1140,10 +1147,10 @@ mod tests {
             show_help: false,
             status: Some("ready"),
             notice: None,
-            jarvis_configured: false,
-            jarvis_connected: false,
-            jarvis_me: None,
-            jarvis_locks: &locks,
+            bus_configured: false,
+            bus_connected: false,
+            bus_me: None,
+            session_locks: &locks,
             config: &config,
             clock: "12:34:56",
             zoomed: false,
@@ -1172,7 +1179,7 @@ mod tests {
         assert!(text.contains("[keep]"));
         assert!(text.contains("working"));
         assert!(text.contains("agent"));
-        assert!(text.contains("[jarvis]"));
+        assert!(text.contains("[managed]"));
         assert!(text.contains("idle"));
         assert!(text.contains("HELLO_PANE_ONE"));
         assert!(text.contains("JARVIS_PANE_TWO"));
@@ -1218,10 +1225,10 @@ mod tests {
             show_help: true,
             status: Some("hint"),
             notice: None,
-            jarvis_configured: false,
-            jarvis_connected: false,
-            jarvis_me: None,
-            jarvis_locks: &locks,
+            bus_configured: false,
+            bus_connected: false,
+            bus_me: None,
+            session_locks: &locks,
             config: &config,
             clock: "09:08:07",
             zoomed: false,
@@ -1246,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_jarvis_lock_pills_in_pane_header_and_sidebar() {
+    fn renders_session_lock_pills_in_pane_header_and_sidebar() {
         let mut layout = LayoutState::default();
         let mut workspace = Workspace::new("ws-jarvis", "Jarvis", Tab::new("tab-a", "sess_a", "ta"));
         workspace.tabs.push(Tab::new("tab-b", "sess_b", "tb"));
@@ -1293,10 +1300,10 @@ mod tests {
                 show_help: false,
                 status: None,
                 notice: Some("Taking over from assistant…"),
-                jarvis_configured: true,
-                jarvis_connected: true,
-                jarvis_me: Some("human:me"),
-                jarvis_locks: &locks,
+                bus_configured: true,
+                bus_connected: true,
+                bus_me: Some("human:me"),
+                session_locks: &locks,
                 config: &config,
                 clock: "12:00:00",
                 zoomed: false,
@@ -1358,10 +1365,10 @@ pi = [[{ token = "agent", fg = "#8839ef" }]]
             show_help: false,
             status: None,
             notice: None,
-            jarvis_configured: false,
-            jarvis_connected: false,
-            jarvis_me: None,
-            jarvis_locks: &locks,
+            bus_configured: false,
+            bus_connected: false,
+            bus_me: None,
+            session_locks: &locks,
             config: &config,
             clock: "12:34:56",
             zoomed: false,
@@ -1453,10 +1460,10 @@ hide_tab_bar_when_single_tab = true
             show_help: false,
             status: None,
             notice: None,
-            jarvis_configured: false,
-            jarvis_connected: false,
-            jarvis_me: None,
-            jarvis_locks: &locks,
+            bus_configured: false,
+            bus_connected: false,
+            bus_me: None,
+            session_locks: &locks,
             config: &config,
             clock: "12:00:00",
             zoomed: false,
@@ -1499,10 +1506,10 @@ hide_tab_bar_when_single_tab = true
             show_help: false,
             status: None,
             notice: None,
-            jarvis_configured: false,
-            jarvis_connected: false,
-            jarvis_me: None,
-            jarvis_locks: &locks,
+            bus_configured: false,
+            bus_connected: false,
+            bus_me: None,
+            session_locks: &locks,
             config: &config,
             clock: "12:00:00",
             zoomed: true,

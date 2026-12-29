@@ -180,8 +180,8 @@ pub enum KeyAction {
     SwitchTab(usize),
     NewWorkspace,
     ToggleKeep,
-    JarvisTakeover,
-    JarvisRelease,
+    Takeover,
+    Release,
     Help,
     Command(usize),
     Cancel,
@@ -243,8 +243,8 @@ impl Keymap {
         keymap.replace_action(KeyAction::NextWorkspace, &many(&["prefix+]"]));
         keymap.replace_action(KeyAction::SwitchTab(0), &many(&["prefix+1..9"]));
         keymap.replace_action(KeyAction::ToggleKeep, &many(&["prefix+shift+k"]));
-        keymap.replace_action(KeyAction::JarvisTakeover, &many(&["prefix+shift+t"]));
-        keymap.replace_action(KeyAction::JarvisRelease, &many(&["prefix+u"]));
+        keymap.replace_action(KeyAction::Takeover, &many(&["prefix+shift+t"]));
+        keymap.replace_action(KeyAction::Release, &many(&["prefix+u"]));
         keymap.replace_action(KeyAction::Help, &many(&["prefix+?"]));
 
         if let Some(specs) = &keys.detach {
@@ -313,11 +313,11 @@ impl Keymap {
         if let Some(specs) = &keys.toggle_keep {
             keymap.replace_action(KeyAction::ToggleKeep, specs);
         }
-        if let Some(specs) = &keys.jarvis_takeover {
-            keymap.replace_action(KeyAction::JarvisTakeover, specs);
+        if let Some(specs) = &keys.takeover {
+            keymap.replace_action(KeyAction::Takeover, specs);
         }
-        if let Some(specs) = &keys.jarvis_release {
-            keymap.replace_action(KeyAction::JarvisRelease, specs);
+        if let Some(specs) = &keys.release {
+            keymap.replace_action(KeyAction::Release, specs);
         }
         if let Some(specs) = &keys.help {
             keymap.replace_action(KeyAction::Help, specs);
@@ -545,8 +545,8 @@ pub enum PrefixAction {
     SwitchTab(usize),
     ToggleSidebar,
     ToggleKeep,
-    JarvisTakeover,
-    JarvisRelease,
+    Takeover,
+    Release,
     KillPane,
     Detach,
     ToggleHelp,
@@ -572,8 +572,8 @@ pub fn prefix_action(key: &KeyEvent) -> Option<PrefixAction> {
         KeyCode::Char(c @ '1'..='9') => PrefixAction::SwitchTab(c as usize - '0' as usize),
         KeyCode::Char('b') => PrefixAction::ToggleSidebar,
         KeyCode::Char('K') => PrefixAction::ToggleKeep,
-        KeyCode::Char('T') => PrefixAction::JarvisTakeover,
-        KeyCode::Char('R') => PrefixAction::JarvisRelease,
+        KeyCode::Char('T') => PrefixAction::Takeover,
+        KeyCode::Char('R') => PrefixAction::Release,
         KeyCode::Char('x') => PrefixAction::KillPane,
         KeyCode::Char('d' | 'q') => PrefixAction::Detach,
         KeyCode::Char('?') => PrefixAction::ToggleHelp,
@@ -659,8 +659,8 @@ mod tests {
         assert_eq!(action(KeyCode::Char('k'), KeyModifiers::NONE), Some(PrefixAction::FocusUp));
         assert_eq!(action(KeyCode::Char('l'), KeyModifiers::NONE), Some(PrefixAction::FocusRight));
         assert_eq!(action(KeyCode::Char('K'), KeyModifiers::SHIFT), Some(PrefixAction::ToggleKeep));
-        assert_eq!(action(KeyCode::Char('T'), KeyModifiers::SHIFT), Some(PrefixAction::JarvisTakeover));
-        assert_eq!(action(KeyCode::Char('R'), KeyModifiers::SHIFT), Some(PrefixAction::JarvisRelease));
+        assert_eq!(action(KeyCode::Char('T'), KeyModifiers::SHIFT), Some(PrefixAction::Takeover));
+        assert_eq!(action(KeyCode::Char('R'), KeyModifiers::SHIFT), Some(PrefixAction::Release));
         assert_eq!(action(KeyCode::Char('3'), KeyModifiers::NONE), Some(PrefixAction::SwitchTab(3)));
         assert_eq!(action(KeyCode::Char('?'), KeyModifiers::SHIFT), Some(PrefixAction::ToggleHelp));
         assert_eq!(action(KeyCode::Char('d'), KeyModifiers::NONE), Some(PrefixAction::Detach));
@@ -724,14 +724,8 @@ command = "echo hi"
             keymap.action_for(&key(KeyCode::Char('r'), KeyModifiers::NONE), true),
             Some(KeyAction::ReloadConfig)
         );
-        assert_eq!(
-            keymap.action_for(&key(KeyCode::Char('u'), KeyModifiers::NONE), true),
-            Some(KeyAction::JarvisRelease)
-        );
-        assert_eq!(
-            keymap.action_for(&key(KeyCode::Char('T'), KeyModifiers::SHIFT), true),
-            Some(KeyAction::JarvisTakeover)
-        );
+        assert_eq!(keymap.action_for(&key(KeyCode::Char('u'), KeyModifiers::NONE), true), Some(KeyAction::Release));
+        assert_eq!(keymap.action_for(&key(KeyCode::Char('T'), KeyModifiers::SHIFT), true), Some(KeyAction::Takeover));
         assert_eq!(keymap.action_for(&key(KeyCode::Char('?'), KeyModifiers::SHIFT), true), Some(KeyAction::Help));
     }
 }
