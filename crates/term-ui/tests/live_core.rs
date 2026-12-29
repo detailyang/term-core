@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use term_ui::client::{CoreEvent, TermCoreClient};
 use term_ui::layout::{Axis, LayoutState, Node, Tab, Workspace};
 
-const LAYOUT_DOC: &str = "term-ui.layout";
+const LAYOUT_DOC: &str = "term.layout";
 
 struct TestCore {
     root: PathBuf,

@@ -304,7 +304,7 @@ fn render_tab_bar(frame: &mut Frame, model: &RenderModel<'_>, area: Rect, output
         push(
             &mut spans,
             &mut col,
-            " term-ui".into(),
+            " term".into(),
             Style::default().fg(ACCENT).bg(PANEL_BG).add_modifier(Modifier::BOLD),
         );
     }
@@ -357,7 +357,7 @@ fn render_sidebar(frame: &mut Frame, model: &RenderModel<'_>, area: Rect, output
     }
     let inner = Rect::new(area.x, area.y, inner_width, area.height);
     let header =
-        Line::from(Span::styled(" term-ui", Style::default().fg(ACCENT).bg(PANEL_BG).add_modifier(Modifier::BOLD)));
+        Line::from(Span::styled(" term", Style::default().fg(ACCENT).bg(PANEL_BG).add_modifier(Modifier::BOLD)));
     frame.render_widget(
         Paragraph::new(header).style(Style::default().bg(PANEL_BG)),
         Rect::new(inner.x, inner.y, inner.width, 1),

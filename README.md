@@ -4,7 +4,7 @@ term-core is forked from [`herdrdev/herdr-core`](https://github.com/herdrdev/her
 (Apache-2.0). It keeps upstream wire compatibility
 (`git remote add upstream https://github.com/herdrdev/herdr-core.git`) and a
 `term-core`-isolated runtime footprint, and serves as the terminal runtime
-crate for `jarvis` and a future `term-ui` (`crates/term-ui`).
+crate for `jarvis` and `term` (the TUI binary built from `crates/term-ui`).
 
 `hc` (also installed as `term-core`) runs programs and coding agents in terminals that stay alive after you leave.
 Agents can start other agents, send them work, and hear back; you can attach to any terminal and take over.
@@ -175,23 +175,24 @@ Use `hc get review` for a snapshot or `hc events` to follow changes.
 [The API docs](schema/README.md) cover connecting, terminal streams, events, and status.
 Use `hc connect` to carry the protocol over stdin and stdout, including through SSH.
 
-## term-ui
+## term
 
-`term-ui` is the multi-workspace, multi-tab, split-pane TUI for term-core. It
-connects over the framed core protocol, persists its Workspaces → Tabs → Panes
-layout in the `term-ui.layout` document, adopts externally started terminals
-(terminals labeled `jarvis_session` are collected into a `Jarvis` workspace),
-and detaches without ending any running terminal.
+`term` is the multi-workspace, multi-tab, split-pane TUI for term-core (crate
+`crates/term-ui`, binary `term`, alongside `term-core`). It connects over the
+framed core protocol, persists its Workspaces → Tabs → Panes layout in the
+`term.layout` document, adopts externally started terminals (terminals labeled
+`jarvis_session` are collected into a `Jarvis` workspace), and detaches without
+ending any running terminal.
 
 Build and run:
 
 ```sh
 ZIG=/path/to/zig cargo build -p term-ui
-./target/debug/term-ui --help
-term-ui                                  # default session (starts the core if needed)
-term-ui --session work                   # explicit term-core session
-term-ui --socket /var/lib/jarvis-worker/state/tc.sock
-term-ui --no-sidebar                     # start with the sidebar collapsed
+./target/debug/term --help
+term                                     # default session (starts the core if needed)
+term --session work                      # explicit term-core session
+term --socket /var/lib/jarvis-worker/state/tc.sock
+term --no-sidebar                        # start with the sidebar collapsed
 ```
 
 Keys in normal mode (and pasted text) go to the focused pane; left-clicking a

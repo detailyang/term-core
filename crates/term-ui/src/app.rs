@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 
-pub const LAYOUT_DOC: &str = "term-ui.layout";
+pub const LAYOUT_DOC: &str = "term.layout";
 
 pub struct App {
     client: TermCoreClient,

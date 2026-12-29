@@ -11,7 +11,7 @@ use term_ui::client::TermCoreClient;
 use term_ui::render::{RenderOutput, TerminalGuard, render};
 
 #[derive(Parser, Debug)]
-#[command(name = "term-ui", version, about = "Multi-workspace, multi-tab, split-pane TUI for term-core")]
+#[command(name = "term", version, about = "Multi-workspace, multi-tab, split-pane TUI for term-core")]
 struct Cli {
     /// Explicit term-core socket path (overrides TERM_CORE_SOCKET).
     #[arg(long, value_name = "PATH")]
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
             return match term_core::server::serve() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("term-ui serve: {error}");
+                    eprintln!("term serve: {error}");
                     ExitCode::FAILURE
                 }
             };
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
             return match term_core::holder::run(PathBuf::from(socket)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("term-ui hold: {error}");
+                    eprintln!("term hold: {error}");
                     ExitCode::FAILURE
                 }
             };
@@ -60,7 +60,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("term-ui: {error}");
+            eprintln!("term: {error}");
             ExitCode::FAILURE
         }
     }

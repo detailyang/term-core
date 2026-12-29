@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "term-ui"
+name = "term"
 path = "src/main.rs"
 
 [dependencies]
