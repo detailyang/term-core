@@ -174,7 +174,7 @@ fn jarvis_bridge_takeover_release_refresh_and_identity() {
 
     let (tx, rx) = mpsc::channel();
     let bridge = JarvisBridge::start(
-        JarvisConfig { server: format!("ws://{addr}"), token: token.into(), allow_insecure: false },
+        JarvisConfig { server: format!("ws://{addr}"), token: token.into(), allow_insecure: false, ca_cert: None },
         tx,
     )
     .expect("start Jarvis bridge");

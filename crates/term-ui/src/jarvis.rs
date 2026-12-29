@@ -6,9 +6,10 @@
 
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderValue, Uri, header};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -58,6 +59,7 @@ pub struct JarvisConfig {
     pub server: String,
     pub token: String,
     pub allow_insecure: bool,
+    pub ca_cert: Option<PathBuf>,
 }
 
 /// Strip the `human:` namespace from a lock holder for display.
@@ -74,6 +76,22 @@ pub fn read_token(path: &Path) -> Result<String, String> {
         return Err(format!("Jarvis token file {} is empty", path.display()));
     }
     Ok(token)
+}
+
+/// Load all PEM certificates from a Jarvis CA file.
+pub fn load_ca_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let entries = CertificateDer::pem_file_iter(path)
+        .map_err(|error| format!("cannot read Jarvis CA certificate {}: {error}", path.display()))?;
+    let mut certs = Vec::new();
+    for entry in entries {
+        let cert =
+            entry.map_err(|error| format!("invalid PEM in Jarvis CA certificate {}: {error}", path.display()))?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        return Err(format!("Jarvis CA certificate {} contains no certificates", path.display()));
+    }
+    Ok(certs)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -130,6 +148,9 @@ impl JarvisBridge {
         connection_url(&config)?;
         if config.token.trim().is_empty() {
             return Err("Jarvis token is empty".into());
+        }
+        if let Some(ca_cert) = config.ca_cert.as_deref() {
+            load_ca_certs(ca_cert)?;
         }
         let (commands, command_rx) = unbounded_channel();
         let thread = std::thread::Builder::new()
@@ -539,13 +560,24 @@ fn handle_response_error(
     }
 }
 
-fn build_tls_connector() -> Result<Connector, String> {
+fn build_tls_connector(ca_cert: Option<&Path>) -> Result<Connector, String> {
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     for certificate in native.certs {
         let _ = roots.add(certificate);
     }
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_cert {
+        let mut added = 0usize;
+        for cert in load_ca_certs(path)? {
+            if roots.add(cert).is_ok() {
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return Err(format!("Jarvis CA certificate {} contains no usable certificates", path.display()));
+        }
+    }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -561,7 +593,8 @@ async fn dial(config: &JarvisConfig) -> Result<JarvisWs, String> {
     let uri = Uri::from_str(&connection_url).map_err(|error| format!("invalid Jarvis URL: {error}"))?;
     let authorization =
         HeaderValue::from_str(&format!("Bearer {}", config.token)).map_err(|_| "invalid Jarvis token".to_string())?;
-    let connector = if uri.scheme_str() == Some("wss") { Some(build_tls_connector()?) } else { None };
+    let connector =
+        if uri.scheme_str() == Some("wss") { Some(build_tls_connector(config.ca_cert.as_deref())?) } else { None };
     let mut builder = ClientBuilder::from_uri(uri)
         .add_header(header::AUTHORIZATION, authorization)
         .map_err(|error| format!("cannot build Jarvis request: {error}"))?;
@@ -592,8 +625,87 @@ mod tests {
         assert!(normalized.starts_with("ws://127.0.0.1:3000"), "{normalized}");
         let normalized = normalize_server_url("https://jarvis.example.com", false).unwrap();
         assert!(normalized.starts_with("wss://jarvis.example.com"), "{normalized}");
-        let config =
-            JarvisConfig { server: "ws://127.0.0.1:3000/".into(), token: "secret".into(), allow_insecure: false };
+        let config = JarvisConfig {
+            server: "ws://127.0.0.1:3000/".into(),
+            token: "secret".into(),
+            allow_insecure: false,
+            ca_cert: None,
+        };
         assert_eq!(connection_url(&config).unwrap(), "ws://127.0.0.1:3000/v1/client");
+    }
+
+    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBhjCCAS2gAwIBAgIUaAIIQtJPydzNSBrVLzOZFUCQYEYwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOamFydmlzLXRlc3QtY2EwHhcNMjYxMjI5MTY0NTA3WhcNMzYx\n\
+MjI2MTY0NTA3WjAZMRcwFQYDVQQDDA5qYXJ2aXMtdGVzdC1jYTBZMBMGByqGSM49\n\
+AgEGCCqGSM49AwEHA0IABLIOgDMFklnQbrhDDRpKPChN/k+Fs2tYdj2bJ7LBC8Ou\n\
+Hla9ZJRGHvE3Bwd9Zew3KONkxSYI74/hDIsBGk4qeRmjUzBRMB0GA1UdDgQWBBTT\n\
+a1AJ1CfDE0e1x+Zo5KlO4GwlbDAfBgNVHSMEGDAWgBTTa1AJ1CfDE0e1x+Zo5KlO\n\
+4GwlbDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIENP2eGUkQV9\n\
+VcfSYss2wuGZVdSXQt6tlzrb6gEAc0TTAiBu4h6osu6hZzxoTgB/s6ekDDTEU7WH\n\
+5d7oSE2lnPRgiA==\n\
+-----END CERTIFICATE-----\n";
+
+    fn jarvis_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("term-ui-jarvis-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_ca_certs_rejects_missing_file() {
+        let path = std::env::temp_dir().join(format!("term-ui-jarvis-missing-{}.pem", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let error = load_ca_certs(&path).unwrap_err();
+        assert!(error.contains("cannot read Jarvis CA certificate"), "{error}");
+    }
+
+    #[test]
+    fn load_ca_certs_rejects_empty_garbage_and_invalid_pem() {
+        let dir = jarvis_test_dir("invalid-ca");
+        let empty = dir.join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        let error = load_ca_certs(&empty).unwrap_err();
+        assert!(error.contains("contains no certificates"), "{error}");
+
+        let garbage = dir.join("garbage.pem");
+        std::fs::write(&garbage, "not a pem certificate\n").unwrap();
+        let error = load_ca_certs(&garbage).unwrap_err();
+        assert!(error.contains("contains no certificates"), "{error}");
+
+        let invalid = dir.join("invalid.pem");
+        std::fs::write(&invalid, "-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n").unwrap();
+        let error = load_ca_certs(&invalid).unwrap_err();
+        assert!(error.contains("invalid PEM in Jarvis CA certificate"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_ca_certs_reads_valid_pem_certificates() {
+        let dir = jarvis_test_dir("valid-ca");
+        let path = dir.join("ca.pem");
+        std::fs::write(&path, format!("{TEST_CA_PEM}{TEST_CA_PEM}")).unwrap();
+        let certs = load_ca_certs(&path).unwrap();
+        assert_eq!(certs.len(), 2);
+        assert!(!certs[0].is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn start_rejects_invalid_ca_cert() {
+        let path = std::env::temp_dir().join(format!("term-ui-jarvis-start-missing-{}.pem", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let config = JarvisConfig {
+            server: "wss://jarvis.example.com".into(),
+            token: "secret".into(),
+            allow_insecure: false,
+            ca_cert: Some(path),
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let error = match JarvisBridge::start(config, tx) {
+            Ok(_) => panic!("expected start to reject missing CA certificate"),
+            Err(error) => error,
+        };
+        assert!(error.contains("cannot read Jarvis CA certificate"), "{error}");
     }
 }

@@ -36,6 +36,9 @@ struct Cli {
     /// Path to Jarvis human.token file (falls back to JARVIS_TOKEN_FILE).
     #[arg(long, value_name = "PATH")]
     jarvis_token_file: Option<PathBuf>,
+    /// Path to a PEM CA certificate for verifying a self-signed Jarvis server (falls back to JARVIS_CA_CERT).
+    #[arg(long, value_name = "PATH")]
+    jarvis_ca: Option<PathBuf>,
     /// Allow plain ws:// off loopback (falls back to JARVIS_ALLOW_INSECURE=1).
     #[arg(long)]
     jarvis_allow_insecure: bool,
@@ -78,9 +81,10 @@ fn resolve_jarvis_config(cli: &Cli) -> Result<Option<JarvisConfig>, String> {
         return Err(format!("Jarvis server {server} requires --jarvis-token-file or JARVIS_TOKEN_FILE"));
     };
     let token = read_token(&token_file)?;
+    let ca_cert = cli.jarvis_ca.clone().or_else(|| std::env::var_os("JARVIS_CA_CERT").map(PathBuf::from));
     let allow_insecure = cli.jarvis_allow_insecure || env_allow_insecure();
     let server = normalize_server_url(&server, allow_insecure)?;
-    Ok(Some(JarvisConfig { server, token, allow_insecure }))
+    Ok(Some(JarvisConfig { server, token, allow_insecure, ca_cert }))
 }
 
 fn run() -> Result<(), String> {
