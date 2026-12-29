@@ -175,6 +175,45 @@ Use `hc get review` for a snapshot or `hc events` to follow changes.
 [The API docs](schema/README.md) cover connecting, terminal streams, events, and status.
 Use `hc connect` to carry the protocol over stdin and stdout, including through SSH.
 
+## term-ui
+
+`term-ui` is the multi-workspace, multi-tab, split-pane TUI for term-core. It
+connects over the framed core protocol, persists its Workspaces → Tabs → Panes
+layout in the `term-ui.layout` document, adopts externally started terminals
+(terminals labeled `jarvis_session` are collected into a `Jarvis` workspace),
+and detaches without ending any running terminal.
+
+Build and run:
+
+```sh
+ZIG=/path/to/zig cargo build -p term-ui
+./target/debug/term-ui --help
+term-ui                                  # default session (starts the core if needed)
+term-ui --session work                   # explicit term-core session
+term-ui --socket /var/lib/jarvis-worker/state/tc.sock
+term-ui --no-sidebar                     # start with the sidebar collapsed
+```
+
+Keys in normal mode (and pasted text) go to the focused pane; left-clicking a
+pane, tab or sidebar item focuses it. Press `Ctrl-b` for prefix commands:
+
+| Key | Action |
+| --- | --- |
+| `Ctrl-b` | send a literal `Ctrl-b` (`^B`) to the focused pane |
+| `\|` or `%` | vertical split (new shell on the right) |
+| `-` or `"` | horizontal split (new shell below) |
+| `n` or `c` | new tab |
+| `w` | new workspace |
+| `h` `j` `k` `l` / arrows | move focus between panes |
+| `[` / `]` | previous / next workspace |
+| `1`..`9` | switch tab |
+| `b` | toggle sidebar |
+| `K` | toggle `terminal.keep` on the focused pane |
+| `x` | kill the focused terminal and close its pane |
+| `d` or `q` | detach cleanly (all terminals keep running) |
+| `?` | toggle the keybindings help overlay |
+| `Esc` | cancel prefix mode |
+
 ## Docs
 
 - [Commands](docs/commands.md): generated from the binary's help.
