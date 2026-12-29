@@ -1,6 +1,12 @@
-# herdr-core (`hc`)
+# term-core
 
-`hc` runs programs and coding agents in terminals that stay alive after you leave.
+term-core is forked from [`herdrdev/herdr-core`](https://github.com/herdrdev/herdr-core)
+(Apache-2.0). It keeps upstream wire compatibility
+(`git remote add upstream https://github.com/herdrdev/herdr-core.git`) and a
+`term-core`-isolated runtime footprint, and serves as the terminal runtime
+crate for `jarvis` and a future `term-ui` (`crates/term-ui`).
+
+`hc` (also installed as `term-core`) runs programs and coding agents in terminals that stay alive after you leave.
 Agents can start other agents, send them work, and hear back; you can attach to any terminal and take over.
 
 Core draws nothing. Use it from your shell, an agent, or your own app.
@@ -82,8 +88,8 @@ saves nothing starts blank.
 
 With no program, `hc run --bg` starts the machine's shell: `$SHELL` (or
 `/bin/sh`) on Unix, PowerShell 7 on Windows if available, else Windows PowerShell.
-Override it in `~/.config/herdr-core/config.toml` (Windows:
-`%APPDATA%\herdr-core\config.toml`, or `$XDG_CONFIG_HOME/herdr-core/config.toml`
+Override it in `~/.config/term-core/config.toml` (Windows:
+`%APPDATA%\term-core\config.toml`, or `$XDG_CONFIG_HOME/term-core/config.toml`
 when set):
 
 ```toml
@@ -183,10 +189,11 @@ For agents, use `hc --skill`.
 ## Build from source
 
 You need Rust, Zig 0.16, and just. CI pins the Rust version in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+Point `ZIG` at a Zig 0.16 binary when it is not on `PATH`:
 
 ```sh
 git submodule update --init --depth 1
-cargo build --locked -p herdr-core
+ZIG=/path/to/zig cargo build --locked -p term-core
 just check
 ```
 

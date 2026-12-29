@@ -23,7 +23,7 @@ rustup target add x86_64-pc-windows-msvc
 ## Checks
 
 ```sh
-cargo build --locked -p herdr-core
+cargo build --locked -p term-core
 just check
 just docs-check
 ```

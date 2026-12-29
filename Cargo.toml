@@ -7,6 +7,14 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
+# Keep dev binaries compact: the installer's noexec-tmpfs test extracts a
+# packaged binary into a 256 MB tmpfs, which full DWARF does not fit.
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
 # Release builds use LTO and strip symbols.
 [profile.release]
 lto = "fat"
