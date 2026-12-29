@@ -254,6 +254,65 @@ impl LayoutState {
         true
     }
 
+    /// Renames a tab; a blank title or a bad index changes nothing.
+    pub fn rename_tab(&mut self, workspace: usize, tab: usize, title: impl Into<String>) -> bool {
+        let title = title.into();
+        let title = title.trim();
+        if title.is_empty() {
+            return false;
+        }
+        let Some(workspace) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        let Some(tab) = workspace.tabs.get_mut(tab) else {
+            return false;
+        };
+        tab.title = title.to_string();
+        true
+    }
+
+    /// Renames a workspace; a blank name or a bad index changes nothing.
+    pub fn rename_workspace(&mut self, workspace: usize, name: impl Into<String>) -> bool {
+        let name = name.into();
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let Some(workspace) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        workspace.name = name.to_string();
+        true
+    }
+
+    /// Every terminal inside one workspace, in tab and pane order.
+    pub fn workspace_terminals(&self, workspace: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(workspace) = self.workspaces.get(workspace) {
+            for tab in &workspace.tabs {
+                out.extend(node_terminals(&tab.root));
+            }
+        }
+        out
+    }
+
+    /// Removes a whole workspace and returns the terminals it held.
+    pub fn close_workspace(&mut self, workspace: usize) -> Vec<String> {
+        if workspace >= self.workspaces.len() {
+            return Vec::new();
+        }
+        let terminals = self.workspace_terminals(workspace);
+        self.workspaces.remove(workspace);
+        if workspace < self.active_workspace {
+            self.active_workspace -= 1;
+        }
+        if self.active_workspace >= self.workspaces.len() {
+            self.active_workspace = self.workspaces.len().saturating_sub(1);
+        }
+        self.normalize();
+        terminals
+    }
+
     /// Moves focus to the geometrically nearest pane in `dir`.
     pub fn move_focus(&mut self, dir: Direction, area: Rect) -> bool {
         let Some(tab) = self.active_tab_mut() else {
@@ -394,6 +453,17 @@ impl LayoutState {
             }
         }
         None
+    }
+}
+
+fn node_terminals(node: &Node) -> Vec<String> {
+    match node {
+        Node::Pane { terminal } => vec![terminal.clone()],
+        Node::Split { left, right, .. } => {
+            let mut out = node_terminals(left);
+            out.extend(node_terminals(right));
+            out
+        }
     }
 }
 
@@ -794,5 +864,43 @@ mod tests {
         assert_eq!(layout.workspaces[0].name, "Jarvis");
         assert_eq!(layout.workspaces[0].tabs[0].title, "session-1");
         assert_eq!(layout.focused_terminal(), Some("t7"));
+    }
+
+    #[test]
+    fn rename_tab_and_workspace_apply_trimmed_names_and_reject_blank_ones() {
+        let mut layout = loaded();
+        layout.workspaces.push(Workspace::new("two", "logs", Tab::new("t2", "tail", "t2")));
+
+        assert!(layout.rename_tab(0, 0, "  deploy logs  "));
+        assert_eq!(layout.workspaces[0].tabs[0].title, "deploy logs");
+        assert!(layout.rename_workspace(1, "sessions"));
+        assert_eq!(layout.workspaces[1].name, "sessions");
+
+        assert!(!layout.rename_tab(0, 0, "   "), "blank titles are ignored");
+        assert_eq!(layout.workspaces[0].tabs[0].title, "deploy logs");
+        assert!(!layout.rename_workspace(0, ""), "blank names are ignored");
+        assert_eq!(layout.workspaces[0].name, "main");
+        assert!(!layout.rename_tab(9, 9, "nowhere"));
+        assert!(!layout.rename_workspace(9, "nowhere"));
+    }
+
+    #[test]
+    fn close_workspace_reports_its_terminals_and_keeps_the_active_index_valid() {
+        let mut layout = loaded();
+        layout.workspaces[0].tabs[0].root = Node::split(Axis::Vertical, 50, Node::pane("t1"), Node::pane("t2"));
+        layout.workspaces.push(Workspace::new("two", "logs", Tab::new("t3", "logs", "t3")));
+        layout.active_workspace = 1;
+
+        assert_eq!(layout.workspace_terminals(0), vec!["t1".to_string(), "t2".to_string()]);
+        assert_eq!(layout.close_workspace(0), vec!["t1".to_string(), "t2".to_string()]);
+        assert_eq!(layout.workspaces.len(), 1);
+        assert_eq!(layout.workspaces[0].name, "logs");
+        assert_eq!(layout.active_workspace, 0, "closing an earlier workspace shifts the index down");
+        assert_eq!(layout.focused_terminal(), Some("t3"));
+
+        assert!(layout.close_workspace(0).contains(&"t3".to_string()));
+        assert!(layout.workspaces.is_empty());
+        assert_eq!(layout.active_workspace, 0);
+        assert!(layout.close_workspace(0).is_empty(), "closing a missing workspace does nothing");
     }
 }

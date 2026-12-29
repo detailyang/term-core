@@ -345,20 +345,25 @@ fn renders_real_herdr_config_as_borderless_light_theme() {
         config: &config,
         zoomed: false,
         workspace_picker: None,
+        context_menu: None,
+        rename: None,
     };
     let (buffer, output) = draw(100, 30, &model);
     let text = buffer_text(&buffer);
     assert_eq!(
         output.pane_areas,
-        vec![("t1".to_string(), Rect::new(18, 0, 82, 29))],
-        "single borderless pane takes the full viewport below the hidden tab bar"
+        vec![("t1".to_string(), Rect::new(18, 0, 82, 30))],
+        "single borderless pane takes the full viewport: no tab bar, no status row"
     );
     assert!(!text.contains("[1:"), "single-tab workspace hides the tab bar:\n{text}");
     assert!(!text.contains('┌') && !text.contains('│'), "no pane frame:\n{text}");
+    assert!(!text.contains(" term"), "no redundant sidebar header:\n{text}");
 
-    // Sidebar surface, active row and workspace label colors.
-    assert_eq!(buffer[(0, 0)].bg, config.theme.sidebar_bg);
-    assert_eq!(buffer[(0, 1)].bg, config.theme.active_row_bg);
+    // Row 0 is the workspace row: the sidebar starts with content, not a title.
+    assert_eq!(buffer[(0, 0)].bg, config.theme.active_row_bg);
+    assert_eq!(buffer[(1, 0)].symbol(), "▸");
+    assert_eq!(buffer[(3, 0)].symbol(), "m");
+    assert_eq!(buffer[(0, 1)].bg, config.theme.active_row_bg, "active tab row follows the workspace");
     let workspace_cell = buffer
         .content()
         .iter()
@@ -399,11 +404,15 @@ fn renders_real_herdr_config_as_borderless_light_theme() {
         config: &config,
         zoomed: false,
         workspace_picker: None,
+        context_menu: None,
+        rename: None,
     };
     let (buffer, output) = draw(100, 30, &model);
     let text = buffer_text(&buffer);
     assert!(text.contains("[1: pi]"), "{text}");
     assert!(text.contains("[2: logs]"), "{text}");
     assert_eq!(buffer[(0, 0)].bg, config.theme.bar_bg);
-    assert_eq!(output.pane_areas, vec![("t1".to_string(), Rect::new(18, 1, 82, 28))]);
+    assert_eq!(buffer[(0, 1)].bg, config.theme.active_row_bg, "sidebar starts one row below the tab bar");
+    assert!(text.contains(" + "), "clickable new-tab button after the last tab:\n{text}");
+    assert_eq!(output.pane_areas, vec![("t1".to_string(), Rect::new(18, 1, 82, 29))]);
 }

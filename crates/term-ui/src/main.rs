@@ -162,8 +162,7 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &
             match event::read().map_err(|error| format!("event read failed: {error}"))? {
                 Event::Key(key) => {
                     if let Err(error) = app.handle_key(key) {
-                        app.status_message = Some(format!("error: {error}"));
-                        app.dirty = true;
+                        app.report_error(format!("error: {error}"));
                     }
                 }
                 Event::Mouse(mouse) => app.handle_mouse(mouse),

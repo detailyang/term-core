@@ -5,8 +5,10 @@ use crate::config::{Config, expand_command};
 use crate::input::{KeyAction, encode_key, encode_paste, is_release};
 use crate::jarvis::{JarvisBridge, JarvisEvent, LockInfo};
 use crate::layout::{Axis, Direction, LayoutState, Tab, Workspace, pane_rects, pane_rects_with_gaps};
-use crate::render::{PaneState, RenderModel, RenderOutput, ScreenAreas, pane_content_rect_for, screen_areas_with};
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crate::render::{
+    PaneState, RenderModel, RenderOutput, ScreenAreas, SidebarAction, pane_content_rect_for, screen_areas_with,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -65,6 +67,159 @@ pub fn toggle_zoom_flag(zoomed: bool, has_active_tab: bool) -> bool {
     has_active_tab && !zoomed
 }
 
+/// Where a right click landed; picks which context menu opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextMenuTarget {
+    SidebarTab { workspace: usize, tab: usize },
+    SidebarWorkspace { workspace: usize },
+    SidebarEmpty,
+    Pane { terminal: String },
+}
+
+/// What a context menu entry does once chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    NewTab(usize),
+    NewWorkspace,
+    RenameTab(usize, usize),
+    RenameWorkspace(usize),
+    SplitVertical,
+    SplitHorizontal,
+    ToggleZoom,
+    CloseTab(usize, usize),
+    CloseWorkspace(usize),
+    ClosePane(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    pub label: String,
+    pub action: ContextMenuAction,
+}
+
+/// Open context menu, anchored at the click position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextMenuState {
+    pub x: u16,
+    pub y: u16,
+    pub items: Vec<ContextMenuItem>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameTarget {
+    Tab { workspace: usize, tab: usize },
+    Workspace { workspace: usize },
+}
+
+/// Inline rename prompt, prefilled with the current title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameState {
+    pub target: RenameTarget,
+    pub value: String,
+}
+
+fn menu_item(label: &str, action: ContextMenuAction) -> ContextMenuItem {
+    ContextMenuItem { label: label.to_string(), action }
+}
+
+/// Menu entries for a right-click target. Deciding code only: no IO.
+pub fn context_menu_items(target: &ContextMenuTarget, active_workspace: usize, zoomed: bool) -> Vec<ContextMenuItem> {
+    match target {
+        ContextMenuTarget::SidebarTab { workspace, tab } => vec![
+            menu_item("New tab", ContextMenuAction::NewTab(*workspace)),
+            menu_item("Rename tab", ContextMenuAction::RenameTab(*workspace, *tab)),
+            menu_item("Split right", ContextMenuAction::SplitVertical),
+            menu_item("Split down", ContextMenuAction::SplitHorizontal),
+            menu_item("Close tab", ContextMenuAction::CloseTab(*workspace, *tab)),
+        ],
+        ContextMenuTarget::SidebarWorkspace { workspace } => vec![
+            menu_item("New tab", ContextMenuAction::NewTab(*workspace)),
+            menu_item("New workspace", ContextMenuAction::NewWorkspace),
+            menu_item("Rename workspace", ContextMenuAction::RenameWorkspace(*workspace)),
+            menu_item("Close workspace", ContextMenuAction::CloseWorkspace(*workspace)),
+        ],
+        ContextMenuTarget::SidebarEmpty => vec![
+            menu_item("New tab", ContextMenuAction::NewTab(active_workspace)),
+            menu_item("New workspace", ContextMenuAction::NewWorkspace),
+        ],
+        ContextMenuTarget::Pane { terminal } => vec![
+            menu_item("Split right", ContextMenuAction::SplitVertical),
+            menu_item("Split down", ContextMenuAction::SplitHorizontal),
+            menu_item(if zoomed { "Unzoom" } else { "Zoom" }, ContextMenuAction::ToggleZoom),
+            menu_item("New tab", ContextMenuAction::NewTab(active_workspace)),
+            menu_item("Close pane", ContextMenuAction::ClosePane(terminal.clone())),
+        ],
+    }
+}
+
+/// What a click landed on, resolved from the last frame's hit rects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClickTarget {
+    MenuItem(usize),
+    SidebarAction(SidebarAction),
+    TabBarNewTab,
+    Tab(usize),
+    Sidebar { workspace: usize, tab: Option<usize> },
+    Pane(String),
+}
+
+pub fn rect_contains(rect: Rect, column: u16, row: u16) -> bool {
+    column >= rect.x
+        && column < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+/// Hit-test the previous frame. Menus win so their rows stay clickable.
+pub fn click_target(output: &RenderOutput, column: u16, row: u16) -> Option<ClickTarget> {
+    let inside = |rect: Rect| rect_contains(rect, column, row);
+    if let Some(entry) = output.menu_hits.iter().find(|entry| inside(entry.1)) {
+        return Some(ClickTarget::MenuItem(entry.0));
+    }
+    if let Some(entry) = output.sidebar_actions.iter().find(|entry| inside(entry.1)) {
+        return Some(ClickTarget::SidebarAction(entry.0));
+    }
+    if output.new_tab_hit.is_some_and(inside) {
+        return Some(ClickTarget::TabBarNewTab);
+    }
+    if let Some(entry) = output.tab_hits.iter().find(|entry| inside(entry.1)) {
+        return Some(ClickTarget::Tab(entry.0));
+    }
+    if let Some(hit) = output.sidebar_hits.iter().find(|hit| inside(hit.rect)) {
+        return Some(ClickTarget::Sidebar { workspace: hit.workspace, tab: hit.tab });
+    }
+    if let Some(entry) = output.pane_areas.iter().find(|entry| inside(entry.1)) {
+        return Some(ClickTarget::Pane(entry.0.clone()));
+    }
+    None
+}
+
+/// Which menu a right click opens, if any. Empty sidebar space is a target too.
+pub fn context_menu_target(
+    output: &RenderOutput,
+    column: u16,
+    row: u16,
+    sidebar: Rect,
+    active_workspace: usize,
+) -> Option<ContextMenuTarget> {
+    match click_target(output, column, row) {
+        Some(ClickTarget::Tab(tab)) => Some(ContextMenuTarget::SidebarTab { workspace: active_workspace, tab }),
+        Some(ClickTarget::Sidebar { workspace, tab }) => Some(match tab {
+            Some(tab) => ContextMenuTarget::SidebarTab { workspace, tab },
+            None => ContextMenuTarget::SidebarWorkspace { workspace },
+        }),
+        Some(ClickTarget::SidebarAction(SidebarAction::NewTab(workspace))) => {
+            Some(ContextMenuTarget::SidebarWorkspace { workspace })
+        }
+        Some(ClickTarget::Pane(terminal)) => Some(ContextMenuTarget::Pane { terminal }),
+        Some(ClickTarget::MenuItem(_))
+        | Some(ClickTarget::SidebarAction(SidebarAction::NewWorkspace))
+        | Some(ClickTarget::TabBarNewTab)
+        | None => rect_contains(sidebar, column, row).then_some(ContextMenuTarget::SidebarEmpty),
+    }
+}
+
 pub struct App {
     client: TermCoreClient,
     events: Receiver<CoreEvent>,
@@ -73,6 +228,8 @@ pub struct App {
     pub layout: LayoutState,
     pub zoomed: bool,
     pub workspace_picker: Option<WorkspacePickerState>,
+    pub context_menu: Option<ContextMenuState>,
+    pub rename: Option<RenameState>,
     pub terminals: HashMap<String, TerminalMeta>,
     pub channels: HashMap<String, u32>,
     pub panes: HashMap<u32, PaneState>,
@@ -124,6 +281,8 @@ impl App {
             layout: LayoutState::default(),
             zoomed: false,
             workspace_picker: None,
+            context_menu: None,
+            rename: None,
             terminals: HashMap::new(),
             channels: HashMap::new(),
             panes: HashMap::new(),
@@ -175,6 +334,14 @@ impl App {
 
     fn set_notice(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now()));
+        self.dirty = true;
+    }
+
+    /// Surface an error where a human sees it: the status text and the toast.
+    pub fn report_error(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.status_message = Some(text.clone());
+        self.notice = Some((text, Instant::now()));
         self.dirty = true;
     }
 
@@ -565,6 +732,12 @@ impl App {
         if is_release(&key) {
             return Ok(());
         }
+        if self.rename.is_some() {
+            return self.handle_rename_key(key);
+        }
+        if self.context_menu.is_some() {
+            return self.handle_context_menu_key(key);
+        }
         if self.workspace_picker.is_some() {
             return self.handle_workspace_picker_key(key);
         }
@@ -655,6 +828,73 @@ impl App {
             }
             KeyAction::Command(index) => self.run_key_command(index)?,
             KeyAction::Cancel => {}
+        }
+        Ok(())
+    }
+
+    fn handle_rename_key(&mut self, key: KeyEvent) -> Result<(), String> {
+        match key.code {
+            KeyCode::Esc => {
+                self.rename = None;
+                self.dirty = true;
+                return Ok(());
+            }
+            KeyCode::Enter => {
+                if let Some(rename) = self.rename.take() {
+                    self.apply_rename(rename);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Some(rename) = self.rename.as_mut() else {
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Backspace => {
+                rename.value.pop();
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                rename.value.push(character);
+            }
+            _ => return Ok(()),
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn handle_context_menu_key(&mut self, key: KeyEvent) -> Result<(), String> {
+        let Some(menu) = self.context_menu.as_ref() else {
+            return Ok(());
+        };
+        let selected = menu.selected;
+        let count = menu.items.len();
+        let down = key.code == KeyCode::Down || key.code == KeyCode::Char('j');
+        let up = key.code == KeyCode::Up || key.code == KeyCode::Char('k');
+        if down || up {
+            let delta = if down { 1 } else { -1 };
+            if let Some(menu) = self.context_menu.as_mut() {
+                menu.selected = picker_step(selected, count, delta);
+            }
+            self.dirty = true;
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.context_menu = None;
+                self.dirty = true;
+            }
+            KeyCode::Enter => {
+                let action = self.take_menu_action(selected);
+                self.context_menu = None;
+                self.dirty = true;
+                if let Some(action) = action {
+                    self.dispatch_context_action(action);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -838,6 +1078,7 @@ impl App {
         self.layout_dirty = true;
         self.sync_or_status();
         self.maybe_persist();
+        self.ensure_terminal()?;
         self.dirty = true;
         Ok(())
     }
@@ -916,22 +1157,184 @@ impl App {
     }
 
     fn kill_focused(&mut self) -> Result<(), String> {
-        self.zoomed = false;
         let Some(terminal) = self.layout.focused_terminal().map(str::to_string) else {
             return Ok(());
         };
-        self.client.kill_terminal(&terminal)?;
-        self.layout.close_pane(&terminal);
-        self.terminals.remove(&terminal);
+        self.close_pane_at(&terminal)
+    }
+
+    fn close_pane_at(&mut self, terminal: &str) -> Result<(), String> {
+        self.zoomed = false;
+        self.client.kill_terminal(terminal)?;
+        self.layout.close_pane(terminal);
+        self.terminals.remove(terminal);
         self.layout_dirty = true;
         self.sync_or_status();
         self.maybe_persist();
+        self.ensure_terminal()?;
         self.dirty = true;
         Ok(())
     }
 
+    fn new_tab_in(&mut self, workspace: usize) -> Result<(), String> {
+        if workspace < self.layout.workspaces.len() {
+            self.layout.active_workspace = workspace;
+        }
+        self.new_tab()
+    }
+
+    fn close_tab_at(&mut self, workspace: usize, tab: usize) -> Result<(), String> {
+        if !self.layout.workspaces.get(workspace).is_some_and(|workspace| tab < workspace.tabs.len()) {
+            return Ok(());
+        }
+        self.layout.active_workspace = workspace;
+        if let Some(workspace) = self.layout.active_workspace_mut() {
+            workspace.active_tab = tab;
+        }
+        self.close_active_tab()
+    }
+
+    fn close_workspace(&mut self, workspace: usize) -> Result<(), String> {
+        if workspace >= self.layout.workspaces.len() {
+            return Ok(());
+        }
+        for terminal in self.layout.workspace_terminals(workspace) {
+            if let Err(error) = self.client.kill_terminal(&terminal) {
+                self.report_error(format!("kill {terminal}: {error}"));
+            }
+            self.terminals.remove(&terminal);
+        }
+        self.layout.close_workspace(workspace);
+        self.zoomed = false;
+        self.layout_dirty = true;
+        self.sync_or_status();
+        self.maybe_persist();
+        self.ensure_terminal()?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Never leave the UI with no workspace at all: open a fresh shell instead.
+    fn ensure_terminal(&mut self) -> Result<(), String> {
+        if self.layout.workspaces.is_empty() {
+            self.new_tab()?;
+        }
+        Ok(())
+    }
+
+    fn open_context_menu(&mut self, target: ContextMenuTarget, column: u16, row: u16) {
+        let items = context_menu_items(&target, self.layout.active_workspace, self.zoomed);
+        if items.is_empty() {
+            return;
+        }
+        self.context_menu = Some(ContextMenuState { x: column, y: row, items, selected: 0 });
+        self.dirty = true;
+    }
+
+    fn context_target_at(&self, column: u16, row: u16) -> Option<ContextMenuTarget> {
+        let sidebar = self.screen_areas().sidebar;
+        context_menu_target(&self.last_render, column, row, sidebar, self.layout.active_workspace)
+    }
+
+    fn take_menu_action(&self, index: usize) -> Option<ContextMenuAction> {
+        self.context_menu.as_ref().and_then(|menu| menu.items.get(index)).map(|item| item.action.clone())
+    }
+
+    fn dispatch_context_action(&mut self, action: ContextMenuAction) {
+        if let Err(error) = self.run_context_action(action) {
+            self.report_error(error);
+        }
+    }
+
+    fn run_context_action(&mut self, action: ContextMenuAction) -> Result<(), String> {
+        self.dirty = true;
+        match action {
+            ContextMenuAction::NewTab(workspace) => self.new_tab_in(workspace),
+            ContextMenuAction::NewWorkspace => self.new_workspace(),
+            ContextMenuAction::RenameTab(workspace, tab) => self.prompt_rename_tab(workspace, tab),
+            ContextMenuAction::RenameWorkspace(workspace) => self.prompt_rename_workspace(workspace),
+            ContextMenuAction::SplitVertical => self.new_split(Axis::Vertical),
+            ContextMenuAction::SplitHorizontal => self.new_split(Axis::Horizontal),
+            ContextMenuAction::ToggleZoom => {
+                self.toggle_zoom();
+                Ok(())
+            }
+            ContextMenuAction::CloseTab(workspace, tab) => self.close_tab_at(workspace, tab),
+            ContextMenuAction::CloseWorkspace(workspace) => self.close_workspace(workspace),
+            ContextMenuAction::ClosePane(terminal) => self.close_pane_at(&terminal),
+        }
+    }
+
+    fn prompt_rename_tab(&mut self, workspace: usize, tab: usize) -> Result<(), String> {
+        let Some(title) = self.layout.workspaces.get(workspace).and_then(|w| w.tabs.get(tab)).map(|t| t.title.clone())
+        else {
+            return Ok(());
+        };
+        self.start_rename(RenameTarget::Tab { workspace, tab }, title);
+        Ok(())
+    }
+
+    fn prompt_rename_workspace(&mut self, workspace: usize) -> Result<(), String> {
+        let Some(name) = self.layout.workspaces.get(workspace).map(|w| w.name.clone()) else {
+            return Ok(());
+        };
+        self.start_rename(RenameTarget::Workspace { workspace }, name);
+        Ok(())
+    }
+
+    fn start_rename(&mut self, target: RenameTarget, value: String) {
+        self.rename = Some(RenameState { target, value });
+        self.dirty = true;
+    }
+
+    fn apply_rename(&mut self, rename: RenameState) {
+        let value = rename.value.trim().to_string();
+        if value.is_empty() {
+            self.set_notice("Rename cancelled: empty name");
+            return;
+        }
+        let renamed = match rename.target {
+            RenameTarget::Tab { workspace, tab } => self.layout.rename_tab(workspace, tab, value),
+            RenameTarget::Workspace { workspace } => self.layout.rename_workspace(workspace, value),
+        };
+        if renamed {
+            self.layout_dirty = true;
+            self.maybe_persist();
+        }
+        self.dirty = true;
+    }
+
+    fn select_sidebar(&mut self, workspace: usize, tab: Option<usize>) {
+        self.layout.active_workspace = workspace;
+        self.zoomed = false;
+        if let Some(tab_index) = tab
+            && let Some(workspace) = self.layout.active_workspace_mut()
+            && tab_index < workspace.tabs.len()
+        {
+            workspace.active_tab = tab_index;
+        }
+        self.layout_dirty = true;
+        self.sync_or_status();
+        self.maybe_persist();
+        self.dirty = true;
+    }
+
+    fn focus_pane(&mut self, terminal: &str) {
+        let Some(tab) = self.layout.active_tab_mut() else {
+            return;
+        };
+        if tab.focused == terminal {
+            return;
+        }
+        tab.focused = terminal.to_string();
+        self.layout_dirty = true;
+        self.sync_or_status();
+        self.maybe_persist();
+        self.dirty = true;
+    }
+
     pub fn handle_paste(&mut self, text: String) {
-        if self.show_help || self.workspace_picker.is_some() {
+        if self.show_help || self.workspace_picker.is_some() || self.context_menu.is_some() || self.rename.is_some() {
             return;
         }
         let Some(channel) = self.focused_channel else {
@@ -946,43 +1349,72 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        // The rename prompt owns the frame: it is keyboard-only and modal.
+        if self.rename.is_some() {
             return;
         }
         let (column, row) = (mouse.column, mouse.row);
-        let contains = |rect: Rect| {
-            column >= rect.x
-                && column < rect.x.saturating_add(rect.width)
-                && row >= rect.y
-                && row < rect.y.saturating_add(rect.height)
-        };
-        if let Some((index, _)) = self.last_render.tab_hits.iter().find(|(_, rect)| contains(*rect)) {
-            let index = *index;
-            self.switch_tab(index);
-            return;
-        }
-        if let Some(hit) = self.last_render.sidebar_hits.iter().find(|hit| contains(hit.rect)).cloned() {
-            self.layout.active_workspace = hit.workspace;
-            self.zoomed = false;
-            if let Some(tab_index) = hit.tab
-                && let Some(workspace) = self.layout.active_workspace_mut()
-                && tab_index < workspace.tabs.len()
-            {
-                workspace.active_tab = tab_index;
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                if self.context_menu.is_none() {
+                    return;
+                }
+                let hovered = self
+                    .last_render
+                    .menu_hits
+                    .iter()
+                    .find(|entry| rect_contains(entry.1, column, row))
+                    .map(|entry| entry.0);
+                if let Some(index) = hovered
+                    && let Some(menu) = self.context_menu.as_mut()
+                    && index < menu.items.len()
+                    && menu.selected != index
+                {
+                    menu.selected = index;
+                    self.dirty = true;
+                }
             }
-            self.layout_dirty = true;
-            self.sync_or_status();
-            self.maybe_persist();
-            return;
-        }
-        if let Some((terminal, _)) = self.last_render.pane_areas.iter().find(|(_, rect)| contains(*rect)).cloned()
-            && let Some(tab) = self.layout.active_tab_mut()
-            && tab.focused != terminal
-        {
-            tab.focused = terminal;
-            self.layout_dirty = true;
-            self.sync_or_status();
-            self.maybe_persist();
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.context_menu = None;
+                self.dirty = true;
+                if let Some(target) = self.context_target_at(column, row) {
+                    if let ContextMenuTarget::Pane { terminal } = &target {
+                        let terminal = terminal.clone();
+                        self.focus_pane(&terminal);
+                    }
+                    self.open_context_menu(target, column, row);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.context_menu.is_some() {
+                    let action = match click_target(&self.last_render, column, row) {
+                        Some(ClickTarget::MenuItem(index)) => self.take_menu_action(index),
+                        _ => None,
+                    };
+                    self.context_menu = None;
+                    self.dirty = true;
+                    if let Some(action) = action {
+                        self.dispatch_context_action(action);
+                    }
+                    return;
+                }
+                match click_target(&self.last_render, column, row) {
+                    Some(ClickTarget::SidebarAction(SidebarAction::NewTab(workspace))) => {
+                        self.dispatch_context_action(ContextMenuAction::NewTab(workspace));
+                    }
+                    Some(ClickTarget::SidebarAction(SidebarAction::NewWorkspace)) => {
+                        self.dispatch_context_action(ContextMenuAction::NewWorkspace);
+                    }
+                    Some(ClickTarget::TabBarNewTab) => {
+                        self.dispatch_context_action(ContextMenuAction::NewTab(self.layout.active_workspace));
+                    }
+                    Some(ClickTarget::Tab(index)) => self.switch_tab(index),
+                    Some(ClickTarget::Sidebar { workspace, tab }) => self.select_sidebar(workspace, tab),
+                    Some(ClickTarget::Pane(terminal)) => self.focus_pane(&terminal),
+                    Some(ClickTarget::MenuItem(_)) | None => {}
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1009,6 +1441,8 @@ impl App {
             config: &self.config,
             zoomed: self.zoomed,
             workspace_picker: self.workspace_picker.as_ref(),
+            context_menu: self.context_menu.as_ref(),
+            rename: self.rename.as_ref(),
         }
     }
 
@@ -1072,5 +1506,115 @@ mod tests {
         assert_eq!(picker_step(0, 3, -1), 2, "up wraps");
         assert_eq!(picker_step(1, 0, 1), 0, "empty picker stays at zero");
         assert_eq!(picker_step(9, 3, -1), 1, "out-of-range selection clamps");
+    }
+
+    const SIDEBAR: Rect = Rect { x: 0, y: 0, width: 18, height: 24 };
+
+    /// One frame of hit rects: workspace row, two tab rows, the `+` targets, the
+    /// tab bar, a pane and an open menu.
+    fn frame_output() -> RenderOutput {
+        let mut output = RenderOutput::default();
+        for (row, tab) in [(0u16, None), (1, Some(0)), (2, Some(1))] {
+            output.sidebar_hits.push(crate::render::SidebarHit { workspace: 0, tab, rect: Rect::new(0, row, 18, 1) });
+        }
+        output.sidebar_actions.push((SidebarAction::NewTab(0), Rect::new(16, 0, 2, 1)));
+        output.sidebar_actions.push((SidebarAction::NewWorkspace, Rect::new(0, 4, 18, 1)));
+        output.tab_hits.push((0, Rect::new(20, 0, 7, 1)));
+        output.new_tab_hit = Some(Rect::new(27, 0, 3, 1));
+        output.pane_areas.push(("t1".into(), Rect::new(18, 1, 12, 10)));
+        output.menu_hits.push((0, Rect::new(20, 5, 10, 1)));
+        output.menu_hits.push((1, Rect::new(20, 6, 10, 1)));
+        output
+    }
+
+    fn labels(target: &ContextMenuTarget) -> Vec<String> {
+        context_menu_items(target, 0, false).into_iter().map(|item| item.label).collect()
+    }
+
+    fn actions(target: &ContextMenuTarget) -> Vec<ContextMenuAction> {
+        context_menu_items(target, 0, false).into_iter().map(|item| item.action).collect()
+    }
+
+    #[test]
+    fn right_click_on_a_sidebar_tab_row_offers_tab_actions() {
+        let target = context_menu_target(&frame_output(), 3, 1, SIDEBAR, 0).expect("tab row target");
+        assert_eq!(target, ContextMenuTarget::SidebarTab { workspace: 0, tab: 0 });
+        assert_eq!(labels(&target), ["New tab", "Rename tab", "Split right", "Split down", "Close tab"]);
+        assert_eq!(
+            actions(&target),
+            [
+                ContextMenuAction::NewTab(0),
+                ContextMenuAction::RenameTab(0, 0),
+                ContextMenuAction::SplitVertical,
+                ContextMenuAction::SplitHorizontal,
+                ContextMenuAction::CloseTab(0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn right_click_on_a_workspace_row_or_empty_sidebar_offers_creation() {
+        let output = frame_output();
+        let target = context_menu_target(&output, 3, 0, SIDEBAR, 0).expect("workspace target");
+        assert_eq!(target, ContextMenuTarget::SidebarWorkspace { workspace: 0 });
+        assert_eq!(labels(&target), ["New tab", "New workspace", "Rename workspace", "Close workspace"]);
+        assert_eq!(
+            actions(&target),
+            [
+                ContextMenuAction::NewTab(0),
+                ContextMenuAction::NewWorkspace,
+                ContextMenuAction::RenameWorkspace(0),
+                ContextMenuAction::CloseWorkspace(0),
+            ]
+        );
+
+        let empty = context_menu_target(&output, 5, 12, SIDEBAR, 0).expect("empty sidebar target");
+        assert_eq!(empty, ContextMenuTarget::SidebarEmpty);
+        assert_eq!(labels(&empty), ["New tab", "New workspace"]);
+        assert_eq!(actions(&empty), [ContextMenuAction::NewTab(0), ContextMenuAction::NewWorkspace]);
+        assert!(context_menu_target(&output, 60, 20, SIDEBAR, 0).is_none(), "outside the sidebar is not a target");
+    }
+
+    #[test]
+    fn right_click_on_a_pane_offers_splits_zoom_and_close() {
+        let target = context_menu_target(&frame_output(), 20, 3, SIDEBAR, 0).expect("pane target");
+        assert_eq!(target, ContextMenuTarget::Pane { terminal: "t1".into() });
+        assert_eq!(labels(&target), ["Split right", "Split down", "Zoom", "New tab", "Close pane"]);
+        assert_eq!(
+            actions(&target),
+            [
+                ContextMenuAction::SplitVertical,
+                ContextMenuAction::SplitHorizontal,
+                ContextMenuAction::ToggleZoom,
+                ContextMenuAction::NewTab(0),
+                ContextMenuAction::ClosePane("t1".into()),
+            ]
+        );
+        let zoomed = context_menu_items(&target, 0, true);
+        assert_eq!(zoomed[2].label, "Unzoom", "a zoomed pane offers Unzoom");
+    }
+
+    #[test]
+    fn plus_targets_create_tabs_and_workspaces_with_one_click() {
+        let output = frame_output();
+        assert_eq!(click_target(&output, 16, 0), Some(ClickTarget::SidebarAction(SidebarAction::NewTab(0))));
+        assert_eq!(click_target(&output, 17, 0), Some(ClickTarget::SidebarAction(SidebarAction::NewTab(0))));
+        assert_eq!(click_target(&output, 3, 0), Some(ClickTarget::Sidebar { workspace: 0, tab: None }));
+        assert_eq!(click_target(&output, 3, 2), Some(ClickTarget::Sidebar { workspace: 0, tab: Some(1) }));
+        assert_eq!(click_target(&output, 28, 0), Some(ClickTarget::TabBarNewTab));
+        assert_eq!(click_target(&output, 20, 0), Some(ClickTarget::Tab(0)));
+        assert_eq!(click_target(&output, 5, 4), Some(ClickTarget::SidebarAction(SidebarAction::NewWorkspace)));
+        assert_eq!(click_target(&output, 19, 3), Some(ClickTarget::Pane("t1".into())));
+        assert_eq!(click_target(&output, 60, 20), None, "clicks on empty chrome resolve to nothing");
+    }
+
+    #[test]
+    fn menu_rows_are_click_targets_and_navigation_wraps() {
+        let output = frame_output();
+        assert_eq!(click_target(&output, 21, 6), Some(ClickTarget::MenuItem(1)));
+        assert_eq!(click_target(&output, 21, 12), None);
+        assert_eq!(picker_step(0, 5, 1), 1);
+        assert_eq!(picker_step(4, 5, 1), 0, "down wraps");
+        assert_eq!(picker_step(0, 5, -1), 4, "up wraps");
     }
 }
