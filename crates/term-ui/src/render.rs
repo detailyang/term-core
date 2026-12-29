@@ -71,6 +71,7 @@ pub struct RenderModel<'a> {
     pub jarvis_me: Option<&'a str>,
     pub jarvis_locks: &'a HashMap<String, LockInfo>,
     pub config: &'a Config,
+    pub clock: &'a str,
     pub zoomed: bool,
     pub workspace_picker: Option<&'a WorkspacePickerState>,
     pub context_menu: Option<&'a ContextMenuState>,
@@ -99,6 +100,7 @@ pub struct SidebarHit {
 pub enum SidebarAction {
     NewTab(usize),
     NewWorkspace,
+    ToggleSidebar,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -115,25 +117,24 @@ pub fn screen_areas(area: Rect, show_sidebar: bool) -> ScreenAreas {
     screen_areas_with(area, show_sidebar, &Config::default(), 2)
 }
 
-pub fn screen_areas_with(area: Rect, show_sidebar: bool, config: &Config, tab_count: usize) -> ScreenAreas {
-    let hide_tab_bar = config.ui.hide_tab_bar_when_single_tab && tab_count <= 1;
-    let tab_height = if area.height > 0 && !hide_tab_bar { 1 } else { 0 };
-    // No permanent status row: transient feedback floats as a pill, so the
-    // sidebar and panes run all the way to the bottom edge.
-    let body_height = area.height.saturating_sub(tab_height);
-    let body_y = area.y.saturating_add(tab_height);
-    let tab_bar = Rect::new(area.x, area.y, area.width, tab_height);
-    let status = Rect::default();
-    let body = Rect::new(area.x, body_y, area.width, body_height);
-    let sidebar_width = if show_sidebar && body_height > 0 {
-        let max_by_width = area.width.saturating_sub(20);
-        config.ui.sidebar_width.min(max_by_width)
+pub fn screen_areas_with(area: Rect, show_sidebar: bool, config: &Config, _tab_count: usize) -> ScreenAreas {
+    let sidebar_width =
+        if show_sidebar && area.height > 0 { config.ui.sidebar_width.min(area.width.saturating_sub(20)) } else { 0 };
+    let sidebar = Rect::new(area.x, area.y, sidebar_width, area.height);
+    let right_x = area.x.saturating_add(sidebar_width);
+    let right_width = area.width.saturating_sub(sidebar_width);
+    let tab_height = if area.height >= 3 {
+        2
+    } else if area.height >= 1 {
+        1
     } else {
         0
     };
-    let sidebar = Rect::new(area.x, body_y, sidebar_width, body_height);
+    let tab_bar = Rect::new(right_x, area.y, right_width, tab_height);
     let panes =
-        Rect::new(area.x.saturating_add(sidebar_width), body_y, area.width.saturating_sub(sidebar_width), body_height);
+        Rect::new(right_x, area.y.saturating_add(tab_height), right_width, area.height.saturating_sub(tab_height));
+    let body = Rect::new(area.x, area.y.saturating_add(tab_height), area.width, area.height.saturating_sub(tab_height));
+    let status = Rect::default();
     ScreenAreas { tab_bar, sidebar, body, panes, status }
 }
 
@@ -384,7 +385,12 @@ fn render_tab_bar(frame: &mut Frame, model: &RenderModel<'_>, area: Rect, output
         return;
     }
     let theme = &model.config.theme;
-    frame.render_widget(Block::default().style(Style::default().bg(theme.bar_bg)), area);
+    frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
+    if area.height >= 2 {
+        let line = "─".repeat(usize::from(area.width));
+        let style = Style::default().fg(theme.border).bg(theme.bg);
+        frame.buffer_mut().set_stringn(area.x, area.y + 1, line, usize::from(area.width), style);
+    }
     let mut spans: Vec<Span<'_>> = Vec::new();
     let mut col = 0u16;
     let push = |spans: &mut Vec<Span<'_>>, col: &mut u16, text: String, style: Style| {
@@ -392,93 +398,76 @@ fn render_tab_bar(frame: &mut Frame, model: &RenderModel<'_>, area: Rect, output
         spans.push(Span::styled(text, style));
         *col = col.saturating_add(width);
     };
+    push(&mut spans, &mut col, " ".into(), Style::default().bg(theme.bg));
+    if !model.layout.show_sidebar {
+        let chip_x = col;
+        if col < area.width {
+            let visible = 3u16.min(area.width - col);
+            output.sidebar_actions.push((SidebarAction::ToggleSidebar, Rect::new(area.x + chip_x, area.y, visible, 1)));
+        }
+        push(&mut spans, &mut col, "[▸]".into(), Style::default().fg(theme.muted).bg(theme.sidebar_bg));
+        push(&mut spans, &mut col, " ".into(), Style::default().bg(theme.bg));
+    }
     if let Some(workspace) = model.layout.active_workspace() {
-        let ws_style = Style::default().fg(theme.accent).bg(theme.bar_bg).add_modifier(Modifier::BOLD);
-        push(&mut spans, &mut col, format!(" {} ", workspace.name), ws_style);
-        push(&mut spans, &mut col, "│ ".into(), Style::default().fg(theme.border).bg(theme.bar_bg));
         let active_tab = workspace.active_tab.min(workspace.tabs.len().saturating_sub(1));
         for (index, tab) in workspace.tabs.iter().enumerate() {
-            let label = format!("[{}: {}]", index + 1, tab.title);
-            let width = label.chars().count() as u16;
-            if col < area.width {
-                let visible = width.min(area.width - col);
-                output.tab_hits.push((index, Rect::new(area.x + col, area.y, visible, 1)));
-            }
-            let style = if index == active_tab {
-                Style::default().fg(theme.accent).bg(theme.bar_bg).add_modifier(Modifier::BOLD)
+            let is_active = index == active_tab;
+            let meta = model.terminals.get(&tab.focused);
+            let chip_start = col;
+            if is_active {
+                let (_, dot_color) = tab_status_dot(meta, true, theme);
+                let text_style = Style::default().fg(theme.accent).bg(theme.selection_bg).add_modifier(Modifier::BOLD);
+                let prefix = format!(" [{}: {} ", index + 1, tab.title);
+                let chip_width = prefix.chars().count() as u16 + 1 + 3;
+                if col < area.width {
+                    let visible = chip_width.min(area.width - col);
+                    output.tab_hits.push((index, Rect::new(area.x + chip_start, area.y, visible, 1)));
+                }
+                push(&mut spans, &mut col, prefix, text_style);
+                push(&mut spans, &mut col, "●".into(), Style::default().fg(dot_color).bg(theme.selection_bg));
+                push(&mut spans, &mut col, " ] ".into(), text_style);
             } else {
-                Style::default().fg(theme.muted).bg(theme.bar_bg)
-            };
-            push(&mut spans, &mut col, label, style);
-            push(&mut spans, &mut col, " ".into(), Style::default().fg(theme.muted).bg(theme.bar_bg));
-        }
-        // Clickable ` + ` after the last tab: one left click opens a new tab.
-        if col < area.width {
-            let width = 3u16.min(area.width - col);
-            output.new_tab_hit = Some(Rect::new(area.x + col, area.y, width, 1));
-        }
-        push(&mut spans, &mut col, " + ".into(), Style::default().fg(theme.accent).bg(theme.bar_bg));
-    } else {
-        push(
-            &mut spans,
-            &mut col,
-            " term".into(),
-            Style::default().fg(theme.accent).bg(theme.bar_bg).add_modifier(Modifier::BOLD),
-        );
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bar_bg)), area);
-}
-
-struct SidebarEntry {
-    workspace: usize,
-    tab: Option<usize>,
-    label: String,
-    active: bool,
-    terminal: Option<String>,
-}
-
-fn sidebar_entries(layout: &LayoutState) -> Vec<SidebarEntry> {
-    let mut entries = Vec::new();
-    for (wi, workspace) in layout.workspaces.iter().enumerate() {
-        let workspace_active = wi == layout.active_workspace;
-        entries.push(SidebarEntry {
-            workspace: wi,
-            tab: None,
-            label: workspace.name.clone(),
-            active: workspace_active,
-            terminal: None,
-        });
-        if workspace_active {
-            for (ti, tab) in workspace.tabs.iter().enumerate() {
-                entries.push(SidebarEntry {
-                    workspace: wi,
-                    tab: Some(ti),
-                    label: tab.title.clone(),
-                    active: ti == workspace.active_tab,
-                    terminal: Some(tab.focused.clone()),
-                });
+                let text = format!(" [{}: {}] ", index + 1, tab.title);
+                let chip_width = text.chars().count() as u16;
+                if col < area.width {
+                    let visible = chip_width.min(area.width - col);
+                    output.tab_hits.push((index, Rect::new(area.x + chip_start, area.y, visible, 1)));
+                }
+                push(&mut spans, &mut col, text, Style::default().fg(theme.fg).bg(theme.sidebar_bg));
             }
+            push(&mut spans, &mut col, " ".into(), Style::default().bg(theme.bg));
         }
     }
-    entries
+    let chip_start = col;
+    if col < area.width {
+        let visible = 7u16.min(area.width - col);
+        output.new_tab_hit = Some(Rect::new(area.x + chip_start, area.y, visible, 1));
+    }
+    push(&mut spans, &mut col, " [ + ] ".into(), Style::default().fg(theme.muted).bg(theme.sidebar_bg));
+    let row = Rect::new(area.x, area.y, area.width, 1);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)), row);
+    if !model.clock.is_empty() {
+        let clock_width = model.clock.chars().count() as u16;
+        if area.width.saturating_sub(col) >= clock_width.saturating_add(2) {
+            let x = area.x + area.width - clock_width - 1;
+            let style = Style::default().fg(theme.muted).bg(theme.bg);
+            frame.buffer_mut().set_stringn(x, area.y, model.clock, usize::from(clock_width), style);
+        }
+    }
 }
 
-/// Sidebar status glyph. `None` means plain idle/unknown: the row shows its
-/// tab number instead of a glyph nobody needs to read twice.
-fn status_indicator(meta: Option<&TerminalMeta>, model: &RenderModel<'_>) -> Option<(&'static str, Color)> {
-    let theme = &model.config.theme;
-    let symbols = model.config.ui.symbols();
+fn tab_status_dot(meta: Option<&TerminalMeta>, is_active: bool, theme: &ThemePalette) -> (&'static str, Color) {
     let state = meta.map(|meta| meta.state.as_str()).unwrap_or("live");
     let live = state.is_empty() || state == "live";
     if !live {
-        return Some((if symbols { "✕" } else { "●" }, theme.red));
+        return ("●", theme.red);
     }
     match meta.and_then(|meta| meta.status.as_deref()) {
-        Some("working") => Some((if symbols { "▶" } else { "●" }, theme.accent)),
-        Some("done") => Some((if symbols { "✓" } else { "●" }, theme.green)),
-        Some("blocked" | "waiting") => Some((if symbols { "!" } else { "●" }, theme.amber)),
-        Some("error") => Some((if symbols { "!" } else { "●" }, theme.red)),
-        _ => None,
+        Some("error") => ("●", theme.red),
+        Some("blocked" | "waiting") => ("●", theme.amber),
+        Some("working" | "done") => ("●", theme.green),
+        _ if is_active => ("●", theme.accent),
+        _ => ("○", theme.muted),
     }
 }
 
@@ -529,107 +518,151 @@ fn render_sidebar(frame: &mut Frame, model: &RenderModel<'_>, area: Rect, output
         return;
     }
     let theme = &model.config.theme;
-    let borderless = model.config.ui.borderless();
-    if borderless {
-        frame.render_widget(Block::default().style(Style::default().bg(theme.sidebar_bg)), area);
-    } else {
-        let block = Block::default()
-            .borders(Borders::RIGHT)
-            .border_style(Style::default().fg(theme.border))
-            .style(Style::default().bg(theme.sidebar_bg));
-        frame.render_widget(block, area);
+    frame.render_widget(Block::default().style(Style::default().bg(theme.sidebar_bg)), area);
+    let has_divider = area.width >= 2;
+    let divider_x = area.x + area.width.saturating_sub(1);
+    let inner_width = area.width.saturating_sub(1);
+    let inner_x = area.x;
+    let bottom = area.y.saturating_add(area.height);
+    if has_divider {
+        let collapse_y = area.y.saturating_add(area.height / 2);
+        let divider_style = Style::default().fg(theme.border).bg(theme.sidebar_bg);
+        let buf = frame.buffer_mut();
+        for row in area.y..bottom {
+            buf.set_stringn(divider_x, row, "│", 1, divider_style);
+        }
+        if area.height >= 3 {
+            buf.set_stringn(divider_x, area.y + 1, "┼", 1, divider_style);
+        }
+        if collapse_y > area.y + 1 && collapse_y < bottom {
+            let style = Style::default().fg(theme.muted).bg(theme.sidebar_bg);
+            buf.set_stringn(divider_x, collapse_y, "◂", 1, style);
+            output.sidebar_actions.push((SidebarAction::ToggleSidebar, Rect::new(divider_x, collapse_y, 1, 1)));
+        }
     }
-    let inner_width = if borderless { area.width } else { area.width.saturating_sub(1) };
     if inner_width == 0 {
         return;
     }
-    let inner = Rect::new(area.x, area.y, inner_width, area.height);
-    let bottom = inner.y.saturating_add(inner.height);
-    let mut y = inner.y;
-    for entry in sidebar_entries(model.layout) {
+    if area.height >= 1 {
+        let row = Rect::new(inner_x, area.y, inner_width, 1);
+        let style = Style::default().fg(theme.fg).bg(theme.sidebar_bg).add_modifier(Modifier::BOLD);
+        let line = Line::from(Span::styled(truncate_chars(" term", usize::from(inner_width)), style));
+        frame.render_widget(Paragraph::new(line).style(Style::default().bg(theme.sidebar_bg)), row);
+    }
+    if area.height >= 3 {
+        let line = "─".repeat(usize::from(inner_width));
+        let style = Style::default().fg(theme.border).bg(theme.sidebar_bg);
+        frame.buffer_mut().set_stringn(inner_x, area.y + 1, line, usize::from(inner_width), style);
+    }
+    if area.height >= 3 {
+        let header_y = area.y + 2;
+        let wide = inner_width >= 20;
+        let controls_width = if wide { 8u16 } else { 4u16 };
+        let label_text = if inner_width < 16 { " WS" } else { " WORKSPACES" };
+        let controls_x = inner_x + inner_width.saturating_sub(controls_width);
+        let max_label = usize::from(inner_width.saturating_sub(controls_width));
+        let label = truncate_chars(label_text, max_label);
+        let pad = controls_x.saturating_sub(inner_x + label.chars().count() as u16);
+        let label_style = Style::default().fg(theme.muted).bg(theme.sidebar_bg);
+        let control_style = Style::default().fg(theme.muted).bg(theme.sidebar_bg);
+        let mut spans: Vec<Span<'_>> = vec![Span::styled(label, label_style)];
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(usize::from(pad)), Style::default().bg(theme.sidebar_bg)));
+        }
+        if wide {
+            spans.push(Span::styled("[+]", control_style));
+            spans.push(Span::styled(" ", Style::default().bg(theme.sidebar_bg)));
+            spans.push(Span::styled("[◂]", control_style));
+            spans.push(Span::styled(" ", Style::default().bg(theme.sidebar_bg)));
+            output.sidebar_actions.push((SidebarAction::NewWorkspace, Rect::new(controls_x, header_y, 3, 1)));
+            output.sidebar_actions.push((SidebarAction::ToggleSidebar, Rect::new(controls_x + 4, header_y, 3, 1)));
+        } else {
+            spans.push(Span::styled("+", control_style));
+            spans.push(Span::styled(" ", Style::default().bg(theme.sidebar_bg)));
+            spans.push(Span::styled("◂", control_style));
+            spans.push(Span::styled(" ", Style::default().bg(theme.sidebar_bg)));
+            output.sidebar_actions.push((SidebarAction::NewWorkspace, Rect::new(controls_x, header_y, 1, 1)));
+            output.sidebar_actions.push((SidebarAction::ToggleSidebar, Rect::new(controls_x + 2, header_y, 1, 1)));
+        }
+        let row = Rect::new(inner_x, header_y, inner_width, 1);
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.sidebar_bg)), row);
+    }
+    let mut y = area.y.saturating_add(3);
+    for (wi, workspace) in model.layout.workspaces.iter().enumerate() {
         if y >= bottom {
             break;
         }
-        let row = Rect::new(inner.x, y, inner.width, 1);
-        let row_bg = if entry.active { theme.active_row_bg } else { theme.sidebar_bg };
-        let meta = entry.terminal.as_deref().and_then(|address| model.terminals.get(address));
-        let pill = jarvis_pill(meta, model);
-        let pill_width = pill.as_ref().map(|(text, _)| text.chars().count() + 1).unwrap_or(0);
-        let mut spans: Vec<Span<'_>> = Vec::new();
-        match entry.tab {
-            Some(index) => {
-                let used = match status_indicator(meta, model) {
-                    Some((symbol, color)) => {
-                        spans.push(Span::styled(format!("  {symbol} "), Style::default().fg(color).bg(row_bg)));
-                        4
-                    }
-                    None => {
-                        spans.push(Span::styled(
-                            format!("  {} ", index + 1),
-                            Style::default().fg(theme.muted).bg(row_bg),
-                        ));
-                        4
-                    }
-                };
-                let (label_color, bold) = match agent_color_for_meta(meta, model.config) {
-                    Some(color) => (color, true),
-                    None => (if entry.active { theme.accent } else { theme.fg }, entry.active),
-                };
-                let mut label_style = Style::default().fg(label_color).bg(row_bg);
-                if bold {
-                    label_style = label_style.add_modifier(Modifier::BOLD);
-                }
-                let mut label = entry.label.clone();
-                if let Some((agent_name, _)) = agent_for_meta(meta, model.config) {
-                    let lower = label.to_ascii_lowercase();
-                    let agent_lower = agent_name.to_ascii_lowercase();
-                    if lower != agent_lower
-                        && !lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| token == agent_lower)
-                    {
-                        label = agent_name.to_string();
-                    }
-                }
-                let max_label = usize::from(inner.width).saturating_sub(used + 1 + pill_width);
-                spans.push(Span::styled(truncate_chars(&label, max_label), label_style));
-                if let Some((text, color)) = pill {
-                    spans.push(Span::styled(format!(" {text}"), Style::default().fg(color).bg(row_bg)));
-                }
-            }
-            None => {
-                let marker = if entry.active { " ▸ " } else { "   " };
-                let style = Style::default().fg(theme.accent).bg(row_bg).add_modifier(Modifier::BOLD);
-                let used = marker.chars().count();
-                spans.push(Span::styled(marker.to_string(), style));
-                // The right-aligned ` +` is its own hit target: the row selects the
-                // workspace, the `+` opens a tab in it.
-                let plus_width = if inner.width >= 4 { 2 } else { 0 };
-                let max_label = usize::from(inner.width).saturating_sub(used + plus_width);
-                let label = truncate_chars(&entry.label, max_label);
-                let pad = usize::from(inner.width).saturating_sub(used + label.chars().count() + plus_width);
-                spans.push(Span::styled(label, style));
-                if plus_width > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
-                    spans.push(Span::styled(" +", Style::default().fg(theme.muted).bg(row_bg)));
-                    output.sidebar_actions.push((
-                        SidebarAction::NewTab(entry.workspace),
-                        Rect::new(inner.x + inner.width - plus_width as u16, y, plus_width as u16, 1),
-                    ));
-                }
-            }
-        }
-        let line = Line::from(spans);
+        let workspace_active = wi == model.layout.active_workspace;
+        let row_bg = if workspace_active { theme.active_row_bg } else { theme.sidebar_bg };
+        let style = if workspace_active {
+            Style::default().fg(theme.teal).bg(row_bg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.teal).bg(row_bg)
+        };
+        let marker = if workspace_active { " ▾ " } else { " ▸ " };
+        let max_label = usize::from(inner_width).saturating_sub(marker.chars().count());
+        let row = Rect::new(inner_x, y, inner_width, 1);
+        let line = Line::from(vec![
+            Span::styled(marker.to_string(), style),
+            Span::styled(truncate_chars(&workspace.name, max_label), style),
+        ]);
         frame.render_widget(Paragraph::new(line).style(Style::default().bg(row_bg)), row);
-        output.sidebar_hits.push(SidebarHit { workspace: entry.workspace, tab: entry.tab, rect: row });
+        output.sidebar_hits.push(SidebarHit { workspace: wi, tab: None, rect: row });
         y += 1;
-    }
-    // One click away, separated by a quiet row when there is space.
-    if y < bottom {
-        if y + 1 < bottom {
+        if !workspace_active {
+            continue;
+        }
+        for (ti, tab) in workspace.tabs.iter().enumerate() {
+            if y >= bottom {
+                break;
+            }
+            let is_last = ti + 1 == workspace.tabs.len();
+            let is_active = ti == workspace.active_tab;
+            let row_bg = if is_active { theme.selection_bg } else { theme.sidebar_bg };
+            let meta = model.terminals.get(&tab.focused);
+            let pill = jarvis_pill(meta, model);
+            let pill_width = pill.as_ref().map(|(text, _)| text.chars().count() + 1).unwrap_or(0);
+            let connector = if is_last { " └─ " } else { " ├─ " };
+            let (dot, dot_color) = tab_status_dot(meta, is_active, theme);
+            let (label_color, bold) = match agent_color_for_meta(meta, model.config) {
+                Some(color) => (color, true),
+                None => (if is_active { theme.accent } else { theme.fg }, is_active),
+            };
+            let mut label_style = Style::default().fg(label_color).bg(row_bg);
+            if bold {
+                label_style = label_style.add_modifier(Modifier::BOLD);
+            }
+            let mut label = tab.title.clone();
+            if let Some((agent_name, _)) = agent_for_meta(meta, model.config) {
+                let lower = label.to_ascii_lowercase();
+                let agent_lower = agent_name.to_ascii_lowercase();
+                if lower != agent_lower
+                    && !lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| token == agent_lower)
+                {
+                    label = agent_name.to_string();
+                }
+            }
+            let label = format!("{}: {}", ti + 1, label);
+            let used = connector.chars().count() + dot.chars().count() + 1;
+            let max_label = usize::from(inner_width).saturating_sub(used + pill_width);
+            let mut spans: Vec<Span<'_>> = vec![
+                Span::styled(connector.to_string(), Style::default().fg(theme.border).bg(row_bg)),
+                Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(row_bg)),
+                Span::styled(truncate_chars(&label, max_label), label_style),
+            ];
+            if let Some((text, color)) = pill {
+                spans.push(Span::styled(format!(" {text}"), Style::default().fg(color).bg(row_bg)));
+            }
+            let row = Rect::new(inner_x, y, inner_width, 1);
+            frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(row_bg)), row);
+            output.sidebar_hits.push(SidebarHit { workspace: wi, tab: Some(ti), rect: row });
             y += 1;
         }
-        let row = Rect::new(inner.x, y, inner.width, 1);
+    }
+    if y < bottom {
+        let row = Rect::new(inner_x, y, inner_width, 1);
         let style = Style::default().fg(theme.muted).bg(theme.sidebar_bg);
-        let line = Line::from(Span::styled(truncate_chars(" + workspace", usize::from(inner.width)), style));
+        let line = Line::from(Span::styled(truncate_chars(" + workspace", usize::from(inner_width)), style));
         frame.render_widget(Paragraph::new(line).style(Style::default().bg(theme.sidebar_bg)), row);
         output.sidebar_actions.push((SidebarAction::NewWorkspace, row));
     }
@@ -1059,6 +1092,7 @@ mod tests {
             jarvis_me: None,
             jarvis_locks: locks,
             config,
+            clock: "12:34:56",
             zoomed: false,
             workspace_picker: None,
             context_menu: menu,
@@ -1111,6 +1145,7 @@ mod tests {
             jarvis_me: None,
             jarvis_locks: &locks,
             config: &config,
+            clock: "12:34:56",
             zoomed: false,
             workspace_picker: None,
             context_menu: None,
@@ -1119,8 +1154,19 @@ mod tests {
         let (buffer, output) = draw_model(120, 36, &model);
         let text = buffer_text(&buffer);
         assert!(text.contains("main"), "{text}");
-        assert!(text.contains("[1: main]"));
-        assert!(text.contains("[2: logs]"));
+        assert!(text.contains("[1: main ● ]"), "{text}");
+        assert!(text.contains("[2: logs]"), "{text}");
+        assert!(text.contains("[ + ]"), "{text}");
+        assert!(text.contains("12:34:56"), "{text}");
+        assert!(text.contains(" term"), "{text}");
+        assert!(text.contains("WORKSPACES"), "{text}");
+        assert!(text.contains("[+]"), "{text}");
+        assert!(text.contains("[◂]"), "{text}");
+        assert!(text.contains("▾"), "{text}");
+        assert!(text.contains("├─"), "{text}");
+        assert!(text.contains("└─"), "{text}");
+        assert!(text.contains("○"), "{text}");
+        assert!(text.contains(" + workspace"), "{text}");
         assert!(text.contains("Jarvis"));
         assert!(text.contains("build"));
         assert!(text.contains("[keep]"));
@@ -1130,15 +1176,19 @@ mod tests {
         assert!(text.contains("idle"));
         assert!(text.contains("HELLO_PANE_ONE"));
         assert!(text.contains("JARVIS_PANE_TWO"));
-        assert!(!text.contains(" term"), "no redundant sidebar header:\n{text}");
 
-        // No permanent status line: the sidebar and panes reach the last row.
+        // Full-height sidebar and right-column top bar; no permanent status line.
         let areas = screen_areas_with(Rect::new(0, 0, 120, 36), true, &config, 2);
         assert_eq!(areas.status, Rect::default());
-        assert_eq!(areas.sidebar.height, 35);
-        assert_eq!(areas.panes.height, 35);
+        assert_eq!(areas.sidebar, Rect::new(0, 0, 24, 36));
+        assert_eq!(areas.tab_bar, Rect::new(24, 0, 96, 2));
+        assert_eq!(areas.body, Rect::new(0, 2, 120, 34));
+        assert_eq!(areas.panes, Rect::new(24, 2, 96, 34));
         assert_eq!(buffer[(0, 35)].bg, theme.sidebar_bg);
         assert_eq!(buffer[(119, 35)].bg, theme.bg);
+        assert_eq!(buffer[(23, 35)].symbol(), "│");
+        assert_eq!(buffer[(23, 1)].symbol(), "┼");
+        assert_eq!(buffer[(23, 18)].symbol(), "◂");
 
         assert_eq!(output.pane_areas.len(), 2);
         let left = output.pane_areas.iter().find(|(t, _)| t == "t1").unwrap().1;
@@ -1173,6 +1223,7 @@ mod tests {
             jarvis_me: None,
             jarvis_locks: &locks,
             config: &config,
+            clock: "09:08:07",
             zoomed: false,
             workspace_picker: None,
             context_menu: None,
@@ -1180,6 +1231,8 @@ mod tests {
         };
         let (buffer, output) = draw_model(80, 24, &model);
         let text = buffer_text(&buffer);
+        assert!(text.contains(" term"), "{text}");
+        assert!(text.contains("09:08:07"), "{text}");
         assert!(text.contains("Keybindings"), "{text}");
         assert!(text.contains("toggle sidebar"));
         assert!(text.contains("detach"));
@@ -1245,6 +1298,7 @@ mod tests {
                 jarvis_me: Some("human:me"),
                 jarvis_locks: &locks,
                 config: &config,
+                clock: "12:00:00",
                 zoomed: false,
                 workspace_picker: None,
                 context_menu: None,
@@ -1262,7 +1316,7 @@ mod tests {
     }
 
     #[test]
-    fn borderless_single_pane_uses_full_viewport_and_hides_single_tab_bar() {
+    fn borderless_single_pane_uses_remaining_area_below_top_bar() {
         let config = Config::from_toml_str(
             r##"
 [ui]
@@ -1309,6 +1363,7 @@ pi = [[{ token = "agent", fg = "#8839ef" }]]
             jarvis_me: None,
             jarvis_locks: &locks,
             config: &config,
+            clock: "12:34:56",
             zoomed: false,
             workspace_picker: None,
             context_menu: None,
@@ -1316,20 +1371,53 @@ pi = [[{ token = "agent", fg = "#8839ef" }]]
         };
         let (buffer, output) = draw_model(100, 30, &model);
         let text = buffer_text(&buffer);
+        let theme = &config.theme;
         assert_eq!(
             output.pane_areas,
-            vec![("t1".to_string(), Rect::new(18, 0, 82, 30))],
-            "one borderless pane covers the full height without a status row"
+            vec![("t1".to_string(), Rect::new(18, 2, 82, 28))],
+            "borderless pane fills the right column below the independent top bar"
         );
-        assert!(!text.contains("[1:"), "single tab bar must be hidden:\n{text}");
-        assert!(!text.contains(" term"), "row 0 is the workspace row:\n{text}");
-        assert_eq!(buffer[(0, 0)].bg, config.theme.active_row_bg, "active workspace row starts at row 0");
-        assert_eq!(buffer[(18, 0)].bg, config.theme.bg);
-        assert_eq!(buffer[(18, 0)].fg, config.theme.fg);
-        assert_eq!(buffer[(18, 0)].symbol(), "H");
-        assert!(text.contains('▶'), "symbols indicator missing:\n{text}");
-        let pi_cell = buffer.content().iter().find(|cell| cell.symbol() == "p").expect("pi label");
-        assert_eq!(pi_cell.fg, Color::Rgb(0x88, 0x39, 0xef));
+        assert!(text.contains("[1: pi ● ]"), "single-tab workspace keeps the top bar:\n{text}");
+        assert!(text.contains("[ + ]"), "{text}");
+        assert!(text.contains("12:34:56"), "{text}");
+        assert!(text.contains(" term"), "sidebar header present:\n{text}");
+        assert!(text.contains("WORKSPACES"), "{text}");
+        assert!(text.contains("▾"), "{text}");
+        assert!(text.contains("└─"), "{text}");
+        assert!(text.contains(" + workspace"), "{text}");
+        assert!(!text.contains('▶'), "new layout uses status dots:\n{text}");
+        assert_eq!(buffer[(1, 0)].symbol(), "t");
+        assert_eq!(buffer[(1, 0)].fg, theme.fg);
+        assert!(buffer[(1, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(0, 0)].bg, theme.sidebar_bg);
+        assert_eq!(buffer[(0, 1)].symbol(), "─");
+        assert_eq!(buffer[(17, 1)].symbol(), "┼");
+        assert_eq!(buffer[(18, 1)].symbol(), "─");
+        assert_eq!(buffer[(18, 1)].bg, theme.bg);
+        assert_eq!(buffer[(13, 2)].symbol(), "+");
+        assert_eq!(buffer[(15, 2)].symbol(), "◂");
+        assert_eq!(buffer[(0, 3)].bg, theme.active_row_bg, "active workspace row starts at row 3");
+        assert_eq!(buffer[(1, 3)].symbol(), "▾");
+        assert_eq!(buffer[(3, 3)].symbol(), "m");
+        assert_eq!(buffer[(3, 3)].fg, theme.teal);
+        assert!(buffer[(3, 3)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(0, 4)].bg, theme.selection_bg, "active tab row uses selection background");
+        assert_eq!(buffer[(1, 4)].symbol(), "└");
+        assert_eq!(buffer[(4, 4)].symbol(), "●");
+        assert_eq!(buffer[(4, 4)].fg, theme.green);
+        assert_eq!(buffer[(17, 15)].symbol(), "◂");
+        assert_eq!(buffer[(17, 29)].symbol(), "│");
+        assert_eq!(buffer[(18, 2)].bg, theme.bg);
+        assert_eq!(buffer[(18, 2)].fg, theme.fg);
+        assert_eq!(buffer[(18, 2)].symbol(), "H");
+        assert_eq!(buffer[(99, 29)].bg, theme.bg);
+        let pi_cell = buffer
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == "p" && cell.fg == Color::Rgb(0x88, 0x39, 0xef))
+            .expect("pi label");
+        assert_eq!(pi_cell.bg, theme.selection_bg);
+        assert_ne!(buffer[(3, 3)].fg, pi_cell.fg, "workspace teal differs from the per-agent active tab color");
     }
 
     #[test]
@@ -1370,18 +1458,30 @@ hide_tab_bar_when_single_tab = true
             jarvis_me: None,
             jarvis_locks: &locks,
             config: &config,
+            clock: "12:00:00",
             zoomed: false,
             workspace_picker: None,
             context_menu: None,
             rename: None,
         };
         let (buffer, output) = draw_model(80, 24, &model);
+        let text = buffer_text(&buffer);
         let left = output.pane_areas.iter().find(|(t, _)| t == "t1").unwrap().1;
         let right = output.pane_areas.iter().find(|(t, _)| t == "t2").unwrap().1;
-        assert_eq!(left, Rect::new(0, 1, 39, 23));
-        assert_eq!(right, Rect::new(40, 1, 40, 23));
-        assert_eq!(buffer[(39, 1)].symbol(), "│");
-        assert_eq!(buffer[(39, 1)].fg, config.theme.accent);
+        assert_eq!(left, Rect::new(0, 2, 39, 22));
+        assert_eq!(right, Rect::new(40, 2, 40, 22));
+        assert_eq!(buffer[(39, 2)].symbol(), "│");
+        assert_eq!(buffer[(39, 2)].fg, config.theme.accent);
+        assert_eq!(buffer[(0, 1)].symbol(), "─");
+        assert_eq!(buffer[(79, 1)].symbol(), "─");
+        assert!(text.contains("[▸]"), "collapsed sidebar shows reopen affordance:\n{text}");
+        assert!(text.contains("[1: main ● ]"), "{text}");
+        assert!(text.contains("[2: logs]"), "{text}");
+        assert!(text.contains("[ + ]"), "{text}");
+        assert!(
+            output.sidebar_actions.contains(&(SidebarAction::ToggleSidebar, Rect::new(1, 0, 3, 1))),
+            "reopen chip is clickable"
+        );
     }
 
     #[test]
@@ -1404,6 +1504,7 @@ hide_tab_bar_when_single_tab = true
             jarvis_me: None,
             jarvis_locks: &locks,
             config: &config,
+            clock: "12:00:00",
             zoomed: true,
             workspace_picker: Some(&picker),
             context_menu: None,
@@ -1413,6 +1514,7 @@ hide_tab_bar_when_single_tab = true
         let text = buffer_text(&buffer);
         assert_eq!(output.pane_areas.len(), 1, "zoomed view renders only focused pane");
         assert_eq!(output.pane_areas[0].0, "t1");
+        assert_eq!(output.pane_areas[0].1, Rect::new(24, 2, 76, 28));
         assert!(text.contains("[ZOOM]"), "{text}");
         assert!(text.contains("Workspaces"), "{text}");
         assert!(text.contains("main"));
@@ -1421,55 +1523,164 @@ hide_tab_bar_when_single_tab = true
     }
 
     #[test]
-    fn sidebar_starts_with_the_workspace_row_and_offers_new_tab_and_workspace() {
+    fn sidebar_renders_header_workspace_tree_and_footer_actions() {
         let fixture = model_fixture();
         let locks = HashMap::new();
         let config = Config::from_toml_str("[ui]\nstatus_indicators = \"symbols\"\n").unwrap();
         let model = render_model(&fixture, &locks, &config, None, None);
         let (buffer, output) = draw_model(100, 30, &model);
         let text = buffer_text(&buffer);
-        assert!(!text.contains(" term"), "no redundant header row:\n{text}");
+        let theme = &config.theme;
 
-        // Row 1 is the tab bar, so the sidebar's first content row is row 1 too:
-        // the active workspace row itself.
-        let first = output.sidebar_hits[0].rect;
-        assert_eq!(first, Rect::new(0, 1, 21, 1), "22 columns minus the sidebar's right border");
-        assert_eq!(buffer[(1, 1)].symbol(), "▸");
-        assert_eq!(buffer[(3, 1)].symbol(), "m", "workspace name starts on the first row");
-        // Tabs keep their state glyph, and idle tabs fall back to the number.
-        assert_eq!(buffer[(2, 2)].symbol(), "▶", "working terminal keeps its glyph");
-        assert_eq!(buffer[(2, 3)].symbol(), "2", "idle terminal shows its tab number");
-
-        // The workspace row carries a right-aligned `+` that opens a tab.
-        let (action, plus) = output.sidebar_actions[0];
-        assert_eq!(action, SidebarAction::NewTab(0));
-        assert_eq!(plus, Rect::new(first.x + first.width - 2, 1, 2, 1));
-        assert_eq!(buffer[(plus.x + 1, plus.y)].symbol(), "+");
-
-        // A quiet `+ workspace` row one blank line under the list.
-        let (last_action, last_row) = *output.sidebar_actions.last().expect("new workspace target");
-        assert_eq!(last_action, SidebarAction::NewWorkspace);
-        assert_eq!(last_row.y, output.sidebar_hits.last().unwrap().rect.y + 2);
+        assert!(text.contains(" term"), "{text}");
+        assert!(text.contains("WORKSPACES"), "{text}");
+        assert!(text.contains("[+]"), "{text}");
+        assert!(text.contains("[◂]"), "{text}");
         assert!(text.contains(" + workspace"), "{text}");
-        assert_eq!(buffer[(1, last_row.y)].symbol(), "+");
-        // Nothing below steals a row: the sidebar surface runs to the bottom.
-        assert_eq!(buffer[(0, 29)].bg, config.theme.sidebar_bg);
+
+        // Full-height sidebar chrome: header, hairline, junction and divider.
+        assert_eq!(buffer[(1, 0)].symbol(), "t");
+        assert_eq!(buffer[(1, 0)].fg, theme.fg);
+        assert!(buffer[(1, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(0, 0)].bg, theme.sidebar_bg);
+        assert_eq!(buffer[(0, 1)].symbol(), "─");
+        assert_eq!(buffer[(0, 1)].fg, theme.border);
+        assert_eq!(buffer[(23, 0)].symbol(), "│");
+        assert_eq!(buffer[(23, 1)].symbol(), "┼");
+        assert_eq!(buffer[(23, 15)].symbol(), "◂");
+        assert_eq!(buffer[(23, 15)].fg, theme.muted);
+        assert_eq!(buffer[(23, 29)].symbol(), "│");
+        assert_eq!(buffer[(23, 29)].bg, theme.sidebar_bg);
+
+        // WORKSPACES header carries right-aligned [+] and [◂] controls.
+        assert_eq!(buffer[(15, 2)].symbol(), "[");
+        assert_eq!(buffer[(16, 2)].symbol(), "+");
+        assert_eq!(buffer[(17, 2)].symbol(), "]");
+        assert_eq!(buffer[(19, 2)].symbol(), "[");
+        assert_eq!(buffer[(20, 2)].symbol(), "◂");
+        assert_eq!(buffer[(21, 2)].symbol(), "]");
+        let new_ws = output
+            .sidebar_actions
+            .iter()
+            .find(|(action, rect)| *action == SidebarAction::NewWorkspace && rect.y == 2)
+            .copied()
+            .expect("header new workspace target");
+        assert_eq!(new_ws, (SidebarAction::NewWorkspace, Rect::new(15, 2, 3, 1)));
+        let header_collapse = output
+            .sidebar_actions
+            .iter()
+            .find(|(action, rect)| *action == SidebarAction::ToggleSidebar && rect.y == 2)
+            .copied()
+            .expect("header collapse target");
+        assert_eq!(header_collapse, (SidebarAction::ToggleSidebar, Rect::new(19, 2, 3, 1)));
+        let divider_collapse = output
+            .sidebar_actions
+            .iter()
+            .find(|(action, rect)| *action == SidebarAction::ToggleSidebar && rect.x == 23)
+            .copied()
+            .expect("divider collapse target");
+        assert_eq!(divider_collapse, (SidebarAction::ToggleSidebar, Rect::new(23, 15, 1, 1)));
+
+        // Workspace tree rows start at row 3, with tabs under the active workspace.
+        assert_eq!(output.sidebar_hits.len(), 4);
+        assert_eq!(output.sidebar_hits[0].rect, Rect::new(0, 3, 23, 1));
+        assert_eq!(output.sidebar_hits[0].workspace, 0);
+        assert_eq!(output.sidebar_hits[0].tab, None);
+        assert_eq!(buffer[(1, 3)].symbol(), "▾");
+        assert_eq!(buffer[(3, 3)].symbol(), "m");
+        assert_eq!(buffer[(0, 3)].bg, theme.active_row_bg);
+        assert_eq!(buffer[(3, 3)].fg, theme.teal);
+        assert!(buffer[(3, 3)].modifier.contains(Modifier::BOLD));
+
+        assert_eq!(output.sidebar_hits[1].rect, Rect::new(0, 4, 23, 1));
+        assert_eq!(output.sidebar_hits[1].tab, Some(0));
+        assert_eq!(output.sidebar_hits[2].rect, Rect::new(0, 5, 23, 1));
+        assert_eq!(output.sidebar_hits[2].tab, Some(1));
+        assert_eq!(output.sidebar_hits[3].rect, Rect::new(0, 6, 23, 1));
+        assert_eq!(output.sidebar_hits[3].workspace, 1);
+
+        assert_eq!(buffer[(1, 4)].symbol(), "├");
+        assert_eq!(buffer[(2, 4)].symbol(), "─");
+        assert_eq!(buffer[(1, 5)].symbol(), "└");
+        assert_eq!(buffer[(2, 5)].symbol(), "─");
+        assert_eq!(buffer[(4, 4)].symbol(), "●");
+        assert_eq!(buffer[(4, 4)].fg, theme.green);
+        assert_eq!(buffer[(4, 5)].symbol(), "○");
+        assert_eq!(buffer[(4, 5)].fg, theme.muted);
+        assert_eq!(buffer[(0, 4)].bg, theme.selection_bg);
+        assert_eq!(buffer[(0, 5)].bg, theme.sidebar_bg);
+        assert_eq!(buffer[(6, 4)].symbol(), "1");
+        assert_eq!(buffer[(6, 4)].fg, theme.accent);
+        assert!(buffer[(6, 4)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(6, 5)].symbol(), "2");
+        assert_eq!(buffer[(6, 5)].fg, theme.fg);
+        assert_ne!(buffer[(3, 3)].fg, buffer[(6, 4)].fg, "workspace teal differs from the active tab accent");
+        assert_ne!(buffer[(3, 3)].fg, buffer[(6, 5)].fg, "workspace teal differs from inactive tab foreground");
+        assert_eq!(buffer[(1, 6)].symbol(), "▸");
+        assert_eq!(buffer[(3, 6)].symbol(), "J");
+        assert_eq!(buffer[(3, 6)].fg, theme.teal);
+        assert_eq!(buffer[(0, 6)].bg, theme.sidebar_bg);
+
+        // `+ workspace` follows the tree without a blank row and is clickable.
+        let footer = output
+            .sidebar_actions
+            .iter()
+            .find(|(action, rect)| *action == SidebarAction::NewWorkspace && rect.y == 7)
+            .copied()
+            .expect("footer new workspace target");
+        assert_eq!(footer, (SidebarAction::NewWorkspace, Rect::new(0, 7, 23, 1)));
+        assert_eq!(buffer[(1, 7)].symbol(), "+");
+        assert_eq!(buffer[(1, 7)].fg, theme.muted);
+        assert_eq!(buffer[(0, 29)].bg, theme.sidebar_bg);
     }
 
     #[test]
-    fn tab_bar_renders_a_clickable_new_tab_button_after_the_last_tab() {
+    fn tab_bar_renders_pill_chips_new_tab_chip_and_right_aligned_clock() {
         let fixture = model_fixture();
         let locks = HashMap::new();
         let config = Config::default();
+        let theme = &config.theme;
         let model = render_model(&fixture, &locks, &config, None, None);
         let (buffer, output) = draw_model(100, 30, &model);
+        let text = buffer_text(&buffer);
         let hit = output.new_tab_hit.expect("new tab button");
+        assert_eq!(hit, Rect::new(52, 0, 7, 1));
         assert_eq!(hit.y, 0);
         assert_eq!(hit.height, 1);
+        assert_eq!(output.tab_hits[0], (0, Rect::new(25, 0, 14, 1)));
+        assert_eq!(output.tab_hits[1], (1, Rect::new(40, 0, 11, 1)));
         let last_tab = output.tab_hits.last().expect("tab hit").1;
-        assert!(hit.x > last_tab.x, "the button follows the last tab");
-        assert_eq!(buffer[(hit.x + 1, 0)].symbol(), "+");
-        assert!(buffer_text(&buffer).contains(" + "));
+        assert!(hit.x > last_tab.x + last_tab.width, "the button follows the last tab and its gap");
+        assert_eq!(buffer[(hit.x + 3, 0)].symbol(), "+");
+        assert_eq!(buffer[(hit.x + 3, 0)].fg, theme.muted);
+        assert_eq!(buffer[(hit.x + 3, 0)].bg, theme.sidebar_bg);
+        assert!(text.contains(" [ + ] "), "{text}");
+
+        // Active chip uses selection background and an accent bold label.
+        assert_eq!(buffer[(25, 0)].symbol(), " ");
+        assert_eq!(buffer[(26, 0)].symbol(), "[");
+        assert_eq!(buffer[(26, 0)].fg, theme.accent);
+        assert_eq!(buffer[(26, 0)].bg, theme.selection_bg);
+        assert!(buffer[(26, 0)].modifier.contains(Modifier::BOLD));
+        // Inactive chip uses sidebar background and normal foreground.
+        assert_eq!(buffer[(40, 0)].symbol(), " ");
+        assert_eq!(buffer[(41, 0)].symbol(), "[");
+        assert_eq!(buffer[(41, 0)].fg, theme.fg);
+        assert_eq!(buffer[(41, 0)].bg, theme.sidebar_bg);
+
+        // Row 1 is the full-width hairline divider; row 0 is the clean canvas.
+        assert_eq!(buffer[(24, 1)].symbol(), "─");
+        assert_eq!(buffer[(99, 1)].symbol(), "─");
+        assert_eq!(buffer[(24, 1)].fg, theme.border);
+        assert_eq!(buffer[(24, 1)].bg, theme.bg);
+
+        // Clock is right-aligned with one trailing space.
+        assert_eq!(buffer[(91, 0)].symbol(), "1");
+        assert_eq!(buffer[(98, 0)].symbol(), "6");
+        assert_eq!(buffer[(91, 0)].fg, theme.muted);
+        assert_eq!(buffer[(91, 0)].bg, theme.bg);
+        assert_eq!(buffer[(99, 0)].symbol(), " ");
+        assert_eq!(buffer[(99, 0)].bg, theme.bg);
     }
 
     #[test]

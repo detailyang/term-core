@@ -18,6 +18,41 @@ pub fn clamp_ratio(ratio: u16) -> u16 {
     ratio.clamp(MIN_RATIO, MAX_RATIO)
 }
 
+fn normalize_cwd_path(value: &str) -> &str {
+    let trimmed = value.trim();
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() && trimmed.starts_with('/') { "/" } else { stripped }
+}
+
+pub fn workspace_name_from_cwd(cwd: Option<&str>, home: Option<&str>) -> String {
+    let Some(cwd) = cwd else {
+        return "main".into();
+    };
+    let cwd = normalize_cwd_path(cwd);
+    if cwd.is_empty() {
+        return "main".into();
+    }
+    if let Some(home) = home {
+        let home = normalize_cwd_path(home);
+        if !home.is_empty() && home == cwd {
+            return "~".into();
+        }
+    }
+    if cwd == "/" || cwd == "~" {
+        return cwd.into();
+    }
+    std::path::Path::new(cwd)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| "main".into())
+}
+
+pub fn workspace_name_for_cwd(cwd: Option<&str>) -> String {
+    workspace_name_from_cwd(cwd, std::env::var("HOME").ok().as_deref())
+}
+
 fn default_ratio() -> u16 {
     DEFAULT_RATIO
 }
@@ -421,7 +456,7 @@ impl LayoutState {
                 if self.workspaces.is_empty() {
                     self.workspaces.push(Workspace {
                         id: "main".into(),
-                        name: "main".into(),
+                        name: workspace_name_for_cwd(meta.effective_cwd()),
                         tabs: Vec::new(),
                         active_tab: 0,
                     });
@@ -853,6 +888,42 @@ mod tests {
         assert!(!layout.reconcile(&live), "second reconcile is idempotent");
         let jarvis_count = layout.workspaces.iter().filter(|w| w.name == "Jarvis").count();
         assert_eq!(jarvis_count, 1);
+    }
+
+    #[test]
+    fn workspace_name_from_cwd_uses_basename_home_and_fallbacks() {
+        let home = Some("/home/tester");
+        assert_eq!(workspace_name_from_cwd(Some("/home/tester/project"), home), "project");
+        assert_eq!(workspace_name_from_cwd(Some("/home/tester/project///"), home), "project");
+        assert_eq!(workspace_name_from_cwd(Some("  /home/tester/project/  "), home), "project");
+        assert_eq!(workspace_name_from_cwd(Some("/home/tester"), home), "~");
+        assert_eq!(workspace_name_from_cwd(Some("/home/tester/"), Some("/home/tester/")), "~");
+        assert_eq!(workspace_name_from_cwd(Some("/home/tester/src"), home), "src");
+        assert_eq!(workspace_name_from_cwd(Some("/"), home), "/");
+        assert_eq!(workspace_name_from_cwd(Some("///"), home), "/");
+        assert_eq!(workspace_name_from_cwd(Some("~"), home), "~");
+        assert_eq!(workspace_name_from_cwd(None, home), "main");
+        assert_eq!(workspace_name_from_cwd(Some(""), home), "main");
+        assert_eq!(workspace_name_from_cwd(Some("   "), home), "main");
+        assert_eq!(workspace_name_from_cwd(Some("."), home), "main");
+    }
+
+    #[test]
+    fn reconcile_names_an_initial_workspace_from_cwd_and_foreground_cwd() {
+        let mut layout = LayoutState::default();
+        let mut launch = meta("t1", &[]);
+        launch.cwd = "/term-ui-test/launch-dir".into();
+        assert!(layout.reconcile(&[launch]));
+        assert_eq!(layout.workspaces[0].id, "main");
+        assert_eq!(layout.workspaces[0].name, "launch-dir");
+
+        let mut layout = LayoutState::default();
+        let mut foreground = meta("t2", &[]);
+        foreground.cwd = "/term-ui-test/launch-dir".into();
+        foreground.foreground_cwd = Some("/term-ui-test/foreground-dir".into());
+        assert!(layout.reconcile(&[foreground]));
+        assert_eq!(layout.workspaces[0].id, "main");
+        assert_eq!(layout.workspaces[0].name, "foreground-dir");
     }
 
     #[test]

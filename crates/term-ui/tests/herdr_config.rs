@@ -5,13 +5,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 use std::collections::{BTreeMap, HashMap};
 use term_ui::client::TerminalMeta;
 use term_ui::config::Config;
 use term_ui::input::KeyAction;
 use term_ui::layout::{LayoutState, Tab, Workspace};
-use term_ui::render::{PaneState, RenderModel, RenderOutput, render};
+use term_ui::render::{PaneState, RenderModel, RenderOutput, SidebarAction, render};
 
 const HERDR_CONFIG: &str = r##"
 onboarding = false
@@ -343,6 +343,7 @@ fn renders_real_herdr_config_as_borderless_light_theme() {
         jarvis_me: None,
         jarvis_locks: &locks,
         config: &config,
+        clock: "12:34:56",
         zoomed: false,
         workspace_picker: None,
         context_menu: None,
@@ -350,43 +351,93 @@ fn renders_real_herdr_config_as_borderless_light_theme() {
     };
     let (buffer, output) = draw(100, 30, &model);
     let text = buffer_text(&buffer);
+    let theme = &config.theme;
     assert_eq!(
         output.pane_areas,
-        vec![("t1".to_string(), Rect::new(18, 0, 82, 30))],
-        "single borderless pane takes the full viewport: no tab bar, no status row"
+        vec![("t1".to_string(), Rect::new(18, 2, 82, 28))],
+        "borderless pane fills the right column below the independent top bar"
     );
-    assert!(!text.contains("[1:"), "single-tab workspace hides the tab bar:\n{text}");
-    assert!(!text.contains('┌') && !text.contains('│'), "no pane frame:\n{text}");
-    assert!(!text.contains(" term"), "no redundant sidebar header:\n{text}");
+    assert!(text.contains("[1: pi ● ]"), "top bar shows the active tab chip:\n{text}");
+    assert!(text.contains("[ + ]"), "clickable new-tab chip missing:\n{text}");
+    assert!(text.contains("12:34:56"), "right-aligned clock missing:\n{text}");
+    assert!(text.contains(" term"), "sidebar header missing:\n{text}");
+    assert!(text.contains("WORKSPACES"), "sidebar section header missing:\n{text}");
+    assert!(text.contains("▾"), "active workspace marker missing:\n{text}");
+    assert!(text.contains("└─"), "tree connector missing:\n{text}");
+    assert!(text.contains(" + workspace"), "workspace footer missing:\n{text}");
+    assert!(!text.contains('┌') && !text.contains('┐'), "no pane frame:\n{text}");
+    assert!(!text.contains('▶'), "new layout uses status dots:\n{text}");
+    assert!(text.contains('●'), "status dot missing:\n{text}");
 
-    // Row 0 is the workspace row: the sidebar starts with content, not a title.
-    assert_eq!(buffer[(0, 0)].bg, config.theme.active_row_bg);
-    assert_eq!(buffer[(1, 0)].symbol(), "▸");
-    assert_eq!(buffer[(3, 0)].symbol(), "m");
-    assert_eq!(buffer[(0, 1)].bg, config.theme.active_row_bg, "active tab row follows the workspace");
+    // Full-height sidebar chrome and tree rows.
+    assert_eq!(buffer[(0, 0)].bg, theme.sidebar_bg);
+    assert_eq!(buffer[(1, 0)].symbol(), "t");
+    assert_eq!(buffer[(1, 0)].fg, theme.fg);
+    assert!(buffer[(1, 0)].modifier.contains(Modifier::BOLD));
+    assert_eq!(buffer[(0, 1)].symbol(), "─");
+    assert_eq!(buffer[(0, 1)].fg, theme.border);
+    assert_eq!(buffer[(17, 0)].symbol(), "│");
+    assert_eq!(buffer[(17, 1)].symbol(), "┼");
+    assert_eq!(buffer[(17, 15)].symbol(), "◂");
+    assert_eq!(buffer[(17, 15)].fg, theme.muted);
+    assert_eq!(buffer[(17, 29)].symbol(), "│");
+    assert_eq!(buffer[(13, 2)].symbol(), "+");
+    assert_eq!(buffer[(15, 2)].symbol(), "◂");
+    assert!(
+        output.sidebar_actions.contains(&(SidebarAction::NewWorkspace, Rect::new(13, 2, 1, 1))),
+        "narrow header new-workspace target"
+    );
+    assert!(
+        output.sidebar_actions.contains(&(SidebarAction::ToggleSidebar, Rect::new(15, 2, 1, 1))),
+        "narrow header collapse target"
+    );
+    assert!(
+        output.sidebar_actions.contains(&(SidebarAction::ToggleSidebar, Rect::new(17, 15, 1, 1))),
+        "divider collapse target"
+    );
+    assert!(
+        output.sidebar_actions.contains(&(SidebarAction::NewWorkspace, Rect::new(0, 5, 17, 1))),
+        "footer new-workspace target"
+    );
+    assert_eq!(buffer[(0, 3)].bg, theme.active_row_bg);
+    assert_eq!(buffer[(1, 3)].symbol(), "▾");
+    assert_eq!(buffer[(3, 3)].symbol(), "m");
     let workspace_cell = buffer
         .content()
         .iter()
-        .enumerate()
-        .find(|(_, cell)| cell.symbol() == "m" && cell.bg == config.theme.active_row_bg)
-        .map(|(_, cell)| cell)
+        .find(|cell| cell.symbol() == "m" && cell.bg == theme.active_row_bg)
         .expect("workspace label in sidebar");
-    assert_eq!(workspace_cell.fg, config.theme.accent);
+    assert_eq!(workspace_cell.fg, theme.teal);
+    assert!(workspace_cell.modifier.contains(Modifier::BOLD));
+    assert_ne!(workspace_cell.fg, theme.accent, "workspace teal differs from the active tab accent");
+    assert_eq!(buffer[(0, 4)].bg, theme.selection_bg, "active tab row uses selection background");
+    assert_eq!(buffer[(1, 4)].symbol(), "└");
+    assert_eq!(buffer[(2, 4)].symbol(), "─");
+    assert_eq!(buffer[(4, 4)].symbol(), "●");
+    assert_eq!(buffer[(4, 4)].fg, theme.green);
     let agent_cell = buffer
         .content()
         .iter()
         .find(|cell| cell.symbol() == "p" && cell.fg == rgb(0x8839ef))
         .expect("pi agent row uses per-agent purple");
-    assert_eq!(agent_cell.bg, config.theme.active_row_bg);
-    assert!(text.contains('▶'), "symbols status indicator missing:\n{text}");
+    assert_eq!(agent_cell.bg, theme.selection_bg);
+    assert_ne!(workspace_cell.fg, agent_cell.fg, "workspace teal differs from the per-agent active tab color");
+    assert_eq!(buffer[(1, 5)].symbol(), "+");
 
     // Default terminal cells use Latte ink on Latte background.
-    assert_eq!(buffer[(18, 0)].symbol(), "L");
-    assert_eq!(buffer[(18, 0)].fg, config.theme.fg);
-    assert_eq!(buffer[(18, 0)].bg, config.theme.bg);
-    assert_eq!(buffer[(99, 20)].bg, config.theme.bg);
+    assert_eq!(buffer[(18, 2)].symbol(), "L");
+    assert_eq!(buffer[(18, 2)].fg, theme.fg);
+    assert_eq!(buffer[(18, 2)].bg, theme.bg);
+    assert_eq!(buffer[(99, 29)].bg, theme.bg);
+    assert_eq!(buffer[(18, 0)].bg, theme.bg);
+    assert_eq!(buffer[(18, 1)].symbol(), "─");
+    assert_eq!(buffer[(18, 1)].fg, theme.border);
+    assert_eq!(buffer[(18, 1)].bg, theme.bg);
+    assert_eq!(buffer[(91, 0)].symbol(), "1");
+    assert_eq!(buffer[(91, 0)].fg, theme.muted);
+    assert_eq!(buffer[(91, 0)].bg, theme.bg);
 
-    // With a second tab, the tab bar appears in bar_bg and panes shift down one row.
+    // With a second tab, chips appear in the top bar and panes stay below it.
     layout.workspaces[0].tabs.push(Tab::new("tab-2", "logs", "t2"));
     let model = RenderModel {
         layout: &layout,
@@ -402,6 +453,7 @@ fn renders_real_herdr_config_as_borderless_light_theme() {
         jarvis_me: None,
         jarvis_locks: &locks,
         config: &config,
+        clock: "12:34:56",
         zoomed: false,
         workspace_picker: None,
         context_menu: None,
@@ -409,10 +461,19 @@ fn renders_real_herdr_config_as_borderless_light_theme() {
     };
     let (buffer, output) = draw(100, 30, &model);
     let text = buffer_text(&buffer);
-    assert!(text.contains("[1: pi]"), "{text}");
+    assert!(text.contains("[1: pi ● ]"), "{text}");
     assert!(text.contains("[2: logs]"), "{text}");
-    assert_eq!(buffer[(0, 0)].bg, config.theme.bar_bg);
-    assert_eq!(buffer[(0, 1)].bg, config.theme.active_row_bg, "sidebar starts one row below the tab bar");
-    assert!(text.contains(" + "), "clickable new-tab button after the last tab:\n{text}");
-    assert_eq!(output.pane_areas, vec![("t1".to_string(), Rect::new(18, 1, 82, 29))]);
+    assert!(text.contains(" [ + ] "), "clickable new-tab chip after the last tab:\n{text}");
+    assert!(text.contains("├─") && text.contains("└─"), "tree connectors for both tabs:\n{text}");
+    assert_eq!(buffer[(0, 0)].bg, theme.sidebar_bg);
+    assert_eq!(buffer[(0, 1)].bg, theme.sidebar_bg);
+    assert_eq!(buffer[(0, 3)].bg, theme.active_row_bg, "sidebar tree starts at row 3");
+    assert_eq!(buffer[(3, 3)].fg, theme.teal, "workspace row keeps teal styling");
+    assert_eq!(buffer[(6, 5)].symbol(), "2");
+    assert_eq!(buffer[(6, 5)].fg, theme.fg, "inactive tab uses foreground color");
+    assert_ne!(buffer[(3, 3)].fg, buffer[(6, 5)].fg, "workspace and inactive tab colors differ");
+    assert_eq!(buffer[(18, 0)].bg, theme.bg);
+    assert_eq!(buffer[(18, 1)].symbol(), "─");
+    assert_eq!(buffer[(18, 1)].bg, theme.bg);
+    assert_eq!(output.pane_areas, vec![("t1".to_string(), Rect::new(18, 2, 82, 28))]);
 }

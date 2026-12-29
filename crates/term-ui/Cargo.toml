@@ -28,6 +28,9 @@ url = "2"
 vt100 = "0.18"
 webpki-roots = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tokio-websockets = { version = "0.13", features = ["server"] }

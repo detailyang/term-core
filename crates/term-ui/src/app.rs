@@ -4,7 +4,9 @@ use crate::client::{CoreEvent, TermCoreClient, TerminalMeta};
 use crate::config::{Config, expand_command};
 use crate::input::{KeyAction, encode_key, encode_paste, is_release};
 use crate::jarvis::{JarvisBridge, JarvisEvent, LockInfo};
-use crate::layout::{Axis, Direction, LayoutState, Tab, Workspace, pane_rects, pane_rects_with_gaps};
+use crate::layout::{
+    Axis, Direction, LayoutState, Tab, Workspace, pane_rects, pane_rects_with_gaps, workspace_name_for_cwd,
+};
 use crate::render::{
     PaneState, RenderModel, RenderOutput, ScreenAreas, SidebarAction, pane_content_rect_for, screen_areas_with,
 };
@@ -215,9 +217,35 @@ pub fn context_menu_target(
         Some(ClickTarget::Pane(terminal)) => Some(ContextMenuTarget::Pane { terminal }),
         Some(ClickTarget::MenuItem(_))
         | Some(ClickTarget::SidebarAction(SidebarAction::NewWorkspace))
+        | Some(ClickTarget::SidebarAction(SidebarAction::ToggleSidebar))
         | Some(ClickTarget::TabBarNewTab)
         | None => rect_contains(sidebar, column, row).then_some(ContextMenuTarget::SidebarEmpty),
     }
+}
+
+/// Current local wall-clock time as `HH:MM:SS`.
+#[cfg(unix)]
+pub fn current_clock_hms() -> String {
+    let mut now: libc::time_t = 0;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        libc::time(&mut now);
+        !libc::localtime_r(&now, &mut tm).is_null()
+    };
+    if !ok {
+        return "--:--:--".to_string();
+    }
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+/// Current UTC wall-clock time as `HH:MM:SS`.
+#[cfg(not(unix))]
+pub fn current_clock_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
 }
 
 pub struct App {
@@ -236,6 +264,7 @@ pub struct App {
     pub prefix: bool,
     pub show_help: bool,
     pub status_message: Option<String>,
+    pub clock: String,
     pub should_quit: bool,
     pub detaching: bool,
     pub exit_error: Option<String>,
@@ -289,6 +318,7 @@ impl App {
             prefix: false,
             show_help: false,
             status_message: None,
+            clock: current_clock_hms(),
             should_quit: false,
             detaching: false,
             exit_error: None,
@@ -464,6 +494,11 @@ impl App {
             self.notice = None;
             self.dirty = true;
         }
+        let now = current_clock_hms();
+        if now != self.clock {
+            self.clock = now;
+            self.dirty = true;
+        }
     }
 
     fn startup(&mut self, no_sidebar: bool) -> Result<(), String> {
@@ -483,9 +518,7 @@ impl App {
         self.terminals = live.iter().cloned().map(|meta| (meta.address.clone(), meta)).collect();
         changed |= self.layout.reconcile(&live);
         if live.iter().filter(|meta| meta.is_live()).count() == 0 {
-            let (cols, rows) = self.default_shell_size();
-            let meta = self.client.run_shell(None, cols, rows, false)?;
-            self.terminals.insert(meta.address.clone(), meta.clone());
+            let meta = self.create_shell()?;
             changed |= self.layout.reconcile(std::slice::from_ref(&meta));
         }
         self.layout_dirty = changed;
@@ -533,10 +566,25 @@ impl App {
         (content.width.max(20), content.height.max(5))
     }
 
+    fn current_cwd(&self) -> Option<String> {
+        self.layout
+            .focused_terminal()
+            .and_then(|terminal| self.terminals.get(terminal))
+            .and_then(|meta| meta.effective_cwd())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|path| path.to_str().map(str::to_string))
+                    .filter(|cwd| !cwd.trim().is_empty())
+            })
+    }
+
     fn create_shell(&mut self) -> Result<TerminalMeta, String> {
         let (cols, rows) = self.default_shell_size();
+        let cwd = self.current_cwd();
         let argv = self.config.terminal.shell_argv();
-        let meta = self.client.run_shell_with_argv(None, argv.as_deref(), cols, rows, false)?;
+        let meta = self.client.run_shell_with_argv(cwd.as_deref(), argv.as_deref(), cols, rows, false)?;
         self.terminals.insert(meta.address.clone(), meta.clone());
         Ok(meta)
     }
@@ -978,7 +1026,8 @@ impl App {
         let argv = vec!["sh".to_string(), "-lc".to_string(), expanded];
         self.zoomed = false;
         let (cols, rows) = self.default_shell_size();
-        let meta = self.client.run_command(&argv, None, cols, rows, false)?;
+        let cwd = self.current_cwd();
+        let meta = self.client.run_command(&argv, cwd.as_deref(), cols, rows, false)?;
         self.terminals.insert(meta.address.clone(), meta.clone());
         let as_tab = command.r#type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("tab"));
         let focused_exists = self.layout.active_tab().is_some_and(|tab| {
@@ -998,9 +1047,10 @@ impl App {
 
     fn add_tab_for(&mut self, meta: &TerminalMeta) {
         if self.layout.workspaces.is_empty() {
+            let fallback = self.current_cwd();
             self.layout.workspaces.push(Workspace {
                 id: "main".into(),
-                name: "main".into(),
+                name: workspace_name_for_cwd(meta.effective_cwd().or(fallback.as_deref())),
                 tabs: Vec::new(),
                 active_tab: 0,
             });
@@ -1044,11 +1094,11 @@ impl App {
 
     fn new_workspace(&mut self) -> Result<(), String> {
         self.zoomed = false;
+        let fallback = self.current_cwd();
         let meta = self.create_shell()?;
-        let index = self.layout.workspaces.len() + 1;
         let workspace = Workspace {
             id: format!("ws-{}", meta.address),
-            name: format!("ws {index}"),
+            name: workspace_name_for_cwd(meta.effective_cwd().or(fallback.as_deref())),
             tabs: vec![Tab::new(format!("tab-{}", meta.address), meta.display_label(), meta.address)],
             active_tab: 0,
         };
@@ -1405,6 +1455,13 @@ impl App {
                     Some(ClickTarget::SidebarAction(SidebarAction::NewWorkspace)) => {
                         self.dispatch_context_action(ContextMenuAction::NewWorkspace);
                     }
+                    Some(ClickTarget::SidebarAction(SidebarAction::ToggleSidebar)) => {
+                        self.layout.show_sidebar = !self.layout.show_sidebar;
+                        self.layout_dirty = true;
+                        self.sync_or_status();
+                        self.maybe_persist();
+                        self.dirty = true;
+                    }
                     Some(ClickTarget::TabBarNewTab) => {
                         self.dispatch_context_action(ContextMenuAction::NewTab(self.layout.active_workspace));
                     }
@@ -1439,6 +1496,7 @@ impl App {
             jarvis_me: self.jarvis_me.as_deref(),
             jarvis_locks: &self.jarvis_locks,
             config: &self.config,
+            clock: &self.clock,
             zoomed: self.zoomed,
             workspace_picker: self.workspace_picker.as_ref(),
             context_menu: self.context_menu.as_ref(),
@@ -1606,6 +1664,29 @@ mod tests {
         assert_eq!(click_target(&output, 5, 4), Some(ClickTarget::SidebarAction(SidebarAction::NewWorkspace)));
         assert_eq!(click_target(&output, 19, 3), Some(ClickTarget::Pane("t1".into())));
         assert_eq!(click_target(&output, 60, 20), None, "clicks on empty chrome resolve to nothing");
+    }
+
+    #[test]
+    fn toggle_sidebar_click_is_hit_tested_in_sidebar_and_top_bar() {
+        let mut output = frame_output();
+        output.sidebar_actions.push((SidebarAction::ToggleSidebar, Rect::new(12, 0, 3, 1)));
+        assert_eq!(click_target(&output, 13, 0), Some(ClickTarget::SidebarAction(SidebarAction::ToggleSidebar)));
+        assert_eq!(context_menu_target(&output, 13, 0, SIDEBAR, 0), Some(ContextMenuTarget::SidebarEmpty));
+
+        let mut top_bar = RenderOutput::default();
+        top_bar.sidebar_actions.push((SidebarAction::ToggleSidebar, Rect::new(1, 0, 3, 1)));
+        assert_eq!(click_target(&top_bar, 2, 0), Some(ClickTarget::SidebarAction(SidebarAction::ToggleSidebar)));
+        assert_eq!(context_menu_target(&top_bar, 2, 0, SIDEBAR, 0), Some(ContextMenuTarget::SidebarEmpty));
+        assert_eq!(context_menu_target(&top_bar, 2, 0, Rect::default(), 0), None);
+    }
+
+    #[test]
+    fn current_clock_hms_uses_hh_mm_ss_format() {
+        let clock = current_clock_hms();
+        assert_eq!(clock.len(), 8);
+        assert_eq!(clock.as_bytes()[2], b':');
+        assert_eq!(clock.as_bytes()[5], b':');
+        assert!(clock.chars().enumerate().all(|(index, ch)| index == 2 || index == 5 || ch.is_ascii_digit()));
     }
 
     #[test]

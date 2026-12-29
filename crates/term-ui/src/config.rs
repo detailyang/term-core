@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_SIDEBAR_WIDTH: u16 = 22;
+const DEFAULT_SIDEBAR_WIDTH: u16 = 24;
 
 /// Resolved color palette used by every rendered surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -690,7 +690,7 @@ status_indicators = "symbols"
         .unwrap();
         assert_eq!(config.keys.detach, Some(StringOrList::One("prefix+d".into())));
         assert_eq!(config.keys.workspace_picker, Some(StringOrList::Many(vec!["prefix+w".into(), "ctrl+w".into()])));
-        assert_eq!(config.ui.sidebar_width, 22);
+        assert_eq!(config.ui.sidebar_width, 24);
         assert_eq!(config.ui.pane_borders, "off");
         assert!(!config.ui.pane_outer_borders);
         assert!(!config.ui.pane_gaps);
@@ -700,7 +700,7 @@ status_indicators = "symbols"
         assert!(config.ui.symbols());
 
         let defaults = Config::from_toml_str("").unwrap();
-        assert_eq!(defaults.ui.sidebar_width, 22);
+        assert_eq!(defaults.ui.sidebar_width, 24);
         assert_eq!(defaults.ui.pane_borders, "on");
         assert!(defaults.ui.pane_outer_borders);
         assert!(!defaults.ui.pane_gaps);

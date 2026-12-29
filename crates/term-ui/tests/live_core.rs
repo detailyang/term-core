@@ -1,11 +1,14 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+use term_ui::App;
 use term_ui::client::{CoreEvent, TermCoreClient};
-use term_ui::layout::{Axis, LayoutState, Node, Tab, Workspace};
+use term_ui::config::Config;
+use term_ui::layout::{Axis, LayoutState, Node, Tab, Workspace, workspace_name_for_cwd};
 
 const LAYOUT_DOC: &str = "term.layout";
 
@@ -155,6 +158,29 @@ fn wait_for_output(rx: &Receiver<CoreEvent>, channel: u32, output: &mut Vec<u8>,
         assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn live_core_workspaces_are_named_after_the_current_working_directory() {
+    let core = TestCore::start();
+    let (client, rx) = core.connect();
+    let cwd = std::env::current_dir().ok().and_then(|path| path.to_str().map(str::to_string));
+    let expected_name = workspace_name_for_cwd(cwd.as_deref());
+
+    let mut app = App::new_with_config(client, rx, false, (120, 40), Config::default(), None).expect("app startup");
+    assert_eq!(app.layout.workspaces.len(), 1);
+    assert_eq!(app.layout.workspaces[0].name, expected_name);
+
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL)).expect("prefix");
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::NONE)).expect("open workspace picker");
+    assert!(app.workspace_picker.is_some());
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE)).expect("new workspace");
+
+    assert_eq!(app.layout.workspaces.len(), 2);
+    assert_eq!(app.layout.workspaces[1].name, expected_name);
+    assert_ne!(app.layout.workspaces[1].name, "ws 2");
+    app.detach();
 }
 
 #[test]

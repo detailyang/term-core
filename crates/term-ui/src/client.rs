@@ -28,6 +28,7 @@ pub struct TerminalMeta {
     pub labels: BTreeMap<String, String>,
     pub argv: Vec<String>,
     pub cwd: String,
+    pub foreground_cwd: Option<String>,
     pub keep: bool,
     pub state: String,
     pub exit_code: Option<i32>,
@@ -71,6 +72,13 @@ impl TerminalMeta {
                 .map(|items| items.iter().filter_map(Value::as_str).map(String::from).collect())
                 .unwrap_or_default(),
             cwd: value.get("cwd").and_then(Value::as_str).unwrap_or_default().to_string(),
+            foreground_cwd: value
+                .get("foreground")
+                .and_then(|fg| fg.get("cwd"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
             keep: value.get("keep").and_then(Value::as_bool).unwrap_or(false),
             state: value.get("state").and_then(Value::as_str).unwrap_or("live").to_string(),
             exit_code: value.get("exit_code").and_then(Value::as_i64).map(|n| n as i32),
@@ -84,6 +92,14 @@ impl TerminalMeta {
 
     pub fn is_live(&self) -> bool {
         self.state.is_empty() || self.state == "live"
+    }
+
+    pub fn effective_cwd(&self) -> Option<&str> {
+        if let Some(cwd) = self.foreground_cwd.as_deref().map(str::trim).filter(|cwd| !cwd.is_empty()) {
+            return Some(cwd);
+        }
+        let cwd = self.cwd.trim();
+        (!cwd.is_empty()).then_some(cwd)
     }
 
     pub fn jarvis_session(&self) -> Option<&str> {
@@ -655,6 +671,43 @@ fn run_core_command(paths: &term_core::paths::Paths, core_bin: &Path, args: &[&s
     let stdout = String::from_utf8_lossy(&output.stdout);
     let detail = if !stderr.trim().is_empty() { stderr.trim().to_string() } else { stdout.trim().to_string() };
     Err(format!("{} {} failed ({}): {detail}", core_bin.display(), args.join(" "), output.status))
+}
+
+#[cfg(test)]
+mod terminal_meta_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn effective_cwd_prefers_foreground_then_launch_and_ignores_empty() {
+        let foreground = TerminalMeta::from_json(&json!({
+            "address": "t1",
+            "cwd": "/launch",
+            "foreground": {"cwd": " /current "}
+        }));
+        assert_eq!(foreground.foreground_cwd.as_deref(), Some("/current"));
+        assert_eq!(foreground.effective_cwd(), Some("/current"));
+
+        let launch = TerminalMeta::from_json(&json!({
+            "address": "t2",
+            "cwd": "/launch",
+            "foreground": {"cwd": "  "}
+        }));
+        assert_eq!(launch.foreground_cwd, None);
+        assert_eq!(launch.effective_cwd(), Some("/launch"));
+
+        let empty = TerminalMeta::from_json(&json!({
+            "address": "t3",
+            "cwd": "",
+            "foreground": {"cwd": ""}
+        }));
+        assert_eq!(empty.foreground_cwd, None);
+        assert_eq!(empty.effective_cwd(), None);
+
+        let missing = TerminalMeta::from_json(&json!({"address": "t4"}));
+        assert_eq!(missing.foreground_cwd, None);
+        assert_eq!(missing.effective_cwd(), None);
+    }
 }
 
 #[cfg(test)]
