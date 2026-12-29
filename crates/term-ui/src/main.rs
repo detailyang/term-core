@@ -7,12 +7,20 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
 use term_ui::app::App;
-use term_ui::client::TermCoreClient;
+use term_ui::client::{TermCoreClient, connect_or_start_core, is_stale_holder_error, resolve_core_bin, restart_core};
+use term_ui::config::Config;
+use term_ui::jarvis::{JarvisBridge, JarvisConfig, normalize_server_url, read_token};
 use term_ui::render::{RenderOutput, TerminalGuard, render};
 
 #[derive(Parser, Debug)]
 #[command(name = "term", version, about = "Multi-workspace, multi-tab, split-pane TUI for term-core")]
 struct Cli {
+    /// Herdr-compatible TOML config path (overrides TERM_CONFIG_PATH).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Explicit term-core binary for auto-start and recovery (overrides TERM_CORE_BIN).
+    #[arg(long, value_name = "PATH")]
+    core_bin: Option<PathBuf>,
     /// Explicit term-core socket path (overrides TERM_CORE_SOCKET).
     #[arg(long, value_name = "PATH")]
     socket: Option<PathBuf>,
@@ -22,41 +30,18 @@ struct Cli {
     /// Start with the sidebar collapsed.
     #[arg(long)]
     no_sidebar: bool,
+    /// Jarvis server URL (falls back to JARVIS_SERVER).
+    #[arg(long, value_name = "URL")]
+    jarvis_server: Option<String>,
+    /// Path to Jarvis human.token file (falls back to JARVIS_TOKEN_FILE).
+    #[arg(long, value_name = "PATH")]
+    jarvis_token_file: Option<PathBuf>,
+    /// Allow plain ws:// off loopback (falls back to JARVIS_ALLOW_INSECURE=1).
+    #[arg(long)]
+    jarvis_allow_insecure: bool,
 }
 
 fn main() -> ExitCode {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if let Some(first) = args.first().and_then(|arg| arg.to_str()) {
-        // The hidden helpers let term-core's own connect_or_start and holder
-        // machinery launch this binary as a compatible core/holder when no
-        // external term-core daemon is already listening.
-        if first == "--hc-dump-login-env" && std::env::var_os("HC_LOGIN_CAPTURE").is_some() {
-            return dump_login_environment();
-        }
-        if first == "serve" {
-            term_core::client::remember_exe();
-            term_core::platform::prepare_core();
-            return match term_core::server::serve() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("term serve: {error}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        if first == "hold"
-            && let Some(socket) = args.iter().position(|arg| arg == "--socket").and_then(|index| args.get(index + 1))
-        {
-            term_core::client::remember_exe();
-            return match term_core::holder::run(PathBuf::from(socket)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("term hold: {error}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -64,18 +49,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn dump_login_environment() -> ExitCode {
-    use std::io::Write;
-    let mut stdout = std::io::stdout().lock();
-    let written = std::env::vars_os().try_for_each(|(key, value)| {
-        stdout.write_all(key.as_encoded_bytes())?;
-        stdout.write_all(b"=")?;
-        stdout.write_all(value.as_encoded_bytes())?;
-        stdout.write_all(b"\0")
-    });
-    if written.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn format_rpc(error: term_core::rpc::RpcError) -> String {
@@ -86,8 +59,34 @@ fn format_rpc(error: term_core::rpc::RpcError) -> String {
     }
 }
 
+fn env_allow_insecure() -> bool {
+    std::env::var("JARVIS_ALLOW_INSECURE").is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
+}
+
+fn resolve_jarvis_config(cli: &Cli) -> Result<Option<JarvisConfig>, String> {
+    let server = cli
+        .jarvis_server
+        .clone()
+        .or_else(|| std::env::var("JARVIS_SERVER").ok())
+        .map(|server| server.trim().to_string())
+        .filter(|server| !server.is_empty());
+    let Some(server) = server else {
+        return Ok(None);
+    };
+    let token_file = cli.jarvis_token_file.clone().or_else(|| std::env::var_os("JARVIS_TOKEN_FILE").map(PathBuf::from));
+    let Some(token_file) = token_file else {
+        return Err(format!("Jarvis server {server} requires --jarvis-token-file or JARVIS_TOKEN_FILE"));
+    };
+    let token = read_token(&token_file)?;
+    let allow_insecure = cli.jarvis_allow_insecure || env_allow_insecure();
+    let server = normalize_server_url(&server, allow_insecure)?;
+    Ok(Some(JarvisConfig { server, token, allow_insecure }))
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    let jarvis_config = resolve_jarvis_config(&cli)?;
+    let config = Config::load(cli.config.as_deref())?;
     if let Some(socket) = cli.socket {
         // SAFETY: this runs before any threads are spawned (or the terminal is touched).
         unsafe { std::env::set_var("TERM_CORE_SOCKET", socket) };
@@ -97,11 +96,36 @@ fn run() -> Result<(), String> {
         unsafe { std::env::set_var("TERM_CORE_SESSION", session) };
     }
     let paths = term_core::paths::Paths::from_env().map_err(format_rpc)?;
-    let stream = term_core::client::connect_or_start(&paths).map_err(format_rpc)?;
-    let (tx, rx) = mpsc::channel();
-    let client = TermCoreClient::connect(stream, tx)?;
+    let core_bin = resolve_core_bin(cli.core_bin.as_deref());
     let size = crossterm::terminal::size().unwrap_or((120, 36));
-    let mut app = App::new(client, rx, cli.no_sidebar, size)?;
+    let mut recovered = false;
+    let mut app = loop {
+        let stream = match connect_or_start_core(&paths, &core_bin) {
+            Ok(stream) => stream,
+            Err(error) if !recovered && is_stale_holder_error(&error) => {
+                restart_core(&paths, &core_bin)?;
+                recovered = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let (tx, rx) = mpsc::channel();
+        let client = TermCoreClient::connect(stream, tx)?;
+        match App::new_with_config(client, rx, cli.no_sidebar, size, config.clone(), cli.config.clone()) {
+            Ok(app) => break app,
+            Err(error) if !recovered && is_stale_holder_error(&error) => {
+                restart_core(&paths, &core_bin)?;
+                recovered = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    if let Some(config) = jarvis_config {
+        let (jarvis_tx, jarvis_rx) = mpsc::channel();
+        let bridge = JarvisBridge::start(config, jarvis_tx)?;
+        app = app.with_jarvis(bridge, jarvis_rx);
+    }
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))
         .map_err(|error| format!("cannot initialize terminal: {error}"))?;
@@ -118,6 +142,8 @@ fn run() -> Result<(), String> {
 fn event_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App) -> Result<(), String> {
     while !app.should_quit {
         app.drain_events();
+        app.drain_jarvis_events();
+        app.tick();
         if app.dirty {
             let mut output = RenderOutput::default();
             let model = app.render_model();

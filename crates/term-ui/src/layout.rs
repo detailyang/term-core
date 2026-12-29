@@ -445,20 +445,88 @@ fn split_rect(area: Rect, axis: Axis, ratio: u16) -> (Rect, Rect) {
     }
 }
 
+fn split_rect_gapped(area: Rect, axis: Axis, ratio: u16, gaps: bool) -> (Rect, Rect) {
+    if !gaps {
+        return split_rect(area, axis, ratio);
+    }
+    let ratio = u32::from(clamp_ratio(ratio));
+    match axis {
+        Axis::Vertical => {
+            if area.width < 3 {
+                return split_rect(area, axis, ratio as u16);
+            }
+            let usable = area.width - 1;
+            let left_width = ((u32::from(usable) * ratio / 100) as u16).clamp(1, usable - 1);
+            let right_width = usable - left_width;
+            (
+                Rect::new(area.x, area.y, left_width, area.height),
+                Rect::new(area.x.saturating_add(left_width).saturating_add(1), area.y, right_width, area.height),
+            )
+        }
+        Axis::Horizontal => {
+            if area.height < 3 {
+                return split_rect(area, axis, ratio as u16);
+            }
+            let usable = area.height - 1;
+            let top_height = ((u32::from(usable) * ratio / 100) as u16).clamp(1, usable - 1);
+            let bottom_height = usable - top_height;
+            (
+                Rect::new(area.x, area.y, area.width, top_height),
+                Rect::new(area.x, area.y.saturating_add(top_height).saturating_add(1), area.width, bottom_height),
+            )
+        }
+    }
+}
+
 /// Deterministic pane rectangles in reading order (left/top before right/bottom).
 pub fn pane_rects(node: &Node, area: Rect) -> Vec<(String, Rect)> {
+    pane_rects_with_gaps(node, area, false)
+}
+
+/// Pane rectangles, optionally reserving one hairline cell between splits.
+pub fn pane_rects_with_gaps(node: &Node, area: Rect, gaps: bool) -> Vec<(String, Rect)> {
     let mut out = Vec::new();
-    fn walk(node: &Node, area: Rect, out: &mut Vec<(String, Rect)>) {
+    fn walk(node: &Node, area: Rect, gaps: bool, out: &mut Vec<(String, Rect)>) {
         match node {
             Node::Pane { terminal } => out.push((terminal.clone(), area)),
             Node::Split { axis, ratio, left, right } => {
-                let (left_area, right_area) = split_rect(area, *axis, *ratio);
-                walk(left, left_area, out);
-                walk(right, right_area, out);
+                let (left_area, right_area) = split_rect_gapped(area, *axis, *ratio, gaps);
+                walk(left, left_area, gaps, out);
+                walk(right, right_area, gaps, out);
             }
         }
     }
-    walk(node, area, &mut out);
+    walk(node, area, gaps, &mut out);
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneDivider {
+    pub rect: Rect,
+    pub axis: Axis,
+    pub active: bool,
+}
+
+/// One-cell divider rectangles between borderless split panes.
+pub fn pane_dividers(node: &Node, area: Rect, focused: &str) -> Vec<PaneDivider> {
+    let mut out = Vec::new();
+    fn walk(node: &Node, area: Rect, focused: &str, out: &mut Vec<PaneDivider>) {
+        match node {
+            Node::Pane { .. } => {}
+            Node::Split { axis, ratio, left, right } => {
+                let (left_area, right_area) = split_rect_gapped(area, *axis, *ratio, true);
+                let rect = match axis {
+                    Axis::Vertical => Rect::new(left_area.x.saturating_add(left_area.width), area.y, 1, area.height),
+                    Axis::Horizontal => Rect::new(area.x, left_area.y.saturating_add(left_area.height), area.width, 1),
+                };
+                let active = node_contains(left, focused) || node_contains(right, focused);
+                out.push(PaneDivider { rect, axis: *axis, active });
+                walk(left, left_area, focused, out);
+                walk(right, right_area, focused, out);
+            }
+        }
+    }
+    walk(node, area, focused, &mut out);
     out
 }
 

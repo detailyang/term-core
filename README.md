@@ -189,14 +189,56 @@ Build and run:
 ```sh
 ZIG=/path/to/zig cargo build -p term-ui
 ./target/debug/term --help
-term                                     # default session (starts the core if needed)
+term                                     # default session (starts term-core if needed)
+term --config ~/.config/herdr/config.toml
+term --core-bin /usr/local/bin/term-core  # explicit core binary (or TERM_CORE_BIN)
 term --session work                      # explicit term-core session
 term --socket /var/lib/jarvis-worker/state/tc.sock
 term --no-sidebar                        # start with the sidebar collapsed
+term --jarvis-server wss://jarvis.example \
+     --jarvis-token-file ~/.jarvis/human.token
 ```
 
+`term` reads Herdr-compatible TOML configuration from `--config <PATH>` (or
+`TERM_CONFIG_PATH`), then `$XDG_CONFIG_HOME/term/config.toml`, then
+`$XDG_CONFIG_HOME/herdr/config.toml`, and falls back to built-in warm dark
+defaults. Unknown Herdr sections are ignored. It understands `catppuccin-latte`
+and `catppuccin-mocha` themes, `[theme.custom]` and `[ui] accent` overrides,
+`[terminal] default_shell` / `shell_mode` (login shell argv, with graceful
+fallback when the shell is missing), compact `[ui]` settings (`sidebar_width`,
+`pane_borders = "off"`, `pane_outer_borders = false`, `pane_gaps`,
+`hide_tab_bar_when_single_tab`, `status_indicators = "symbols"`), per-agent
+sidebar colors from `[ui.sidebar.agents.rows_by_agent]`, and `[keys]` plus
+`[[keys.command]]` bindings. `prefix+r` reloads the config live and `prefix+z`
+zooms the focused pane.
+
+When no core is listening, `term` starts the real `term-core` binary via
+`term-core server start` (resolved from `--core-bin` / `TERM_CORE_BIN`, a
+sibling `term-core` next to `term`, or `PATH`). If a stale holder build-id
+mismatch (`holder build ... is not current`) is reported during startup, `term`
+runs `term-core server restart` once and reconnects automatically, preserving
+running terminals.
+
+Terminals labeled `jarvis_session` bridge to Jarvis Server's `/v1/client`
+WebSocket when `--jarvis-server` (or `JARVIS_SERVER`) is set. The token comes
+from `--jarvis-token-file` (or `JARVIS_TOKEN_FILE`); plain `ws://` is refused
+off loopback unless `--jarvis-allow-insecure` or `JARVIS_ALLOW_INSECURE=1` is
+set. Without a Jarvis server URL, `term` is standalone with no network
+activity.
+
+In a Jarvis pane, typing or pasting automatically acquires the 409 takeover
+lock (`session.takeover`) and still forwards the keys immediately. The pane
+header and sidebar show the live lock state (`[yours]`, `[locked:<name>]`,
+`[needs you]`, `[ai]`, `[handing back]`, or `[jarvis:offline]`). Prefix
+controls: `T takeover  R release`. `T` takes over the focused Jarvis pane
+(forcing past another human); `R` hands control back to the assistant with its
+Re-observe Snapshot.
+
 Keys in normal mode (and pasted text) go to the focused pane; left-clicking a
-pane, tab or sidebar item focuses it. Press `Ctrl-b` for prefix commands:
+pane, tab or sidebar item focuses it. The default prefix is `Ctrl-b`; `[keys]`
+in config replaces it (for example `prefix = "ctrl+a"`) and can remap every
+action below, including `ctrl+1..9` workspace switching and `[[keys.command]]`
+command panes. Default prefix commands:
 
 | Key | Action |
 | --- | --- |
@@ -204,14 +246,18 @@ pane, tab or sidebar item focuses it. Press `Ctrl-b` for prefix commands:
 | `\|` or `%` | vertical split (new shell on the right) |
 | `-` or `"` | horizontal split (new shell below) |
 | `n` or `c` | new tab |
-| `w` | new workspace |
+| `w` | workspace picker (`j`/`k` move, `Enter` switch, `n` new, `Esc` close) |
 | `h` `j` `k` `l` / arrows | move focus between panes |
 | `[` / `]` | previous / next workspace |
 | `1`..`9` | switch tab |
 | `b` | toggle sidebar |
+| `z` | zoom the focused pane (splitting/switching tabs unzooms) |
+| `r` | reload config live |
 | `K` | toggle `terminal.keep` on the focused pane |
+| `T` (Shift+T) | Jarvis takeover on the focused pane (force if another human holds it) |
+| `u` | Jarvis release (hand back to the assistant) |
 | `x` | kill the focused terminal and close its pane |
-| `d` or `q` | detach cleanly (all terminals keep running) |
+| `d` or `q` | detach cleanly (all terminals keep running; Jarvis locks stay untouched) |
 | `?` | toggle the keybindings help overlay |
 | `Esc` | cancel prefix mode |
 

@@ -4086,11 +4086,21 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "crossterm",
+ "futures-util",
+ "http",
  "ratatui",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "term-core",
+ "tokio",
+ "tokio-rustls",
+ "tokio-websockets",
+ "toml",
+ "url",
  "vt100",
+ "webpki-roots",
 ]
 
 [[package]]

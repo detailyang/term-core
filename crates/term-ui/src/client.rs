@@ -8,11 +8,12 @@
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use term_core::platform::Stream;
 use term_core::wire;
 
@@ -285,6 +286,18 @@ impl TermCoreClient {
     }
 
     pub fn run_shell(&self, cwd: Option<&str>, cols: u16, rows: u16, keep: bool) -> Result<TerminalMeta, String> {
+        self.run_shell_with_argv(cwd, None, cols, rows, keep)
+    }
+
+    /// Start a shell, optionally with an explicit shell argv (for example `["fish", "-l"]`).
+    pub fn run_shell_with_argv(
+        &self,
+        cwd: Option<&str>,
+        argv: Option<&[String]>,
+        cols: u16,
+        rows: u16,
+        keep: bool,
+    ) -> Result<TerminalMeta, String> {
         let mut params = json!({
             "size": {"cols": cols.max(1), "rows": rows.max(1)},
             "keep": keep,
@@ -292,12 +305,30 @@ impl TermCoreClient {
         if let Some(cwd) = cwd {
             params["cwd"] = json!(cwd);
         }
+        if let Some(argv) = argv.filter(|argv| !argv.is_empty()) {
+            params["argv"] = json!(argv);
+        }
         let result = self.call("terminal.run", params)?;
         let meta = TerminalMeta::from_json(&result);
         if meta.address.is_empty() {
             return Err("terminal.run returned no terminal address".into());
         }
         Ok(meta)
+    }
+
+    /// Start an explicit argv program (for `[[keys.command]]` panes).
+    pub fn run_command(
+        &self,
+        argv: &[String],
+        cwd: Option<&str>,
+        cols: u16,
+        rows: u16,
+        keep: bool,
+    ) -> Result<TerminalMeta, String> {
+        if argv.is_empty() {
+            return Err("terminal.run argv is empty".into());
+        }
+        self.run_shell_with_argv(cwd, Some(argv), cols, rows, keep)
     }
 
     pub fn attach(&self, terminal: &str, cols: u16, rows: u16, history: usize) -> Result<AttachHandle, String> {
@@ -542,4 +573,118 @@ fn reader_loop(
 pub fn connect_with_events(stream: Stream) -> Result<(TermCoreClient, Receiver<CoreEvent>), String> {
     let (tx, rx) = mpsc::channel();
     Ok((TermCoreClient::connect(stream, tx)?, rx))
+}
+
+fn core_binary_name() -> &'static str {
+    if cfg!(windows) { "term-core.exe" } else { "term-core" }
+}
+
+/// Resolve the real `term-core` binary to launch:
+/// explicit `--core-bin` / `TERM_CORE_BIN`, then sibling `term-core` next to
+/// the running `term` binary, then `term-core` on `PATH`.
+pub fn resolve_core_bin(explicit: Option<&Path>) -> PathBuf {
+    let env = std::env::var_os("TERM_CORE_BIN").filter(|value| !value.is_empty()).map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    resolve_core_bin_with(explicit, env.as_deref(), current_exe.as_deref())
+}
+
+pub fn resolve_core_bin_with(explicit: Option<&Path>, env: Option<&Path>, current_exe: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit.filter(|path| !path.as_os_str().is_empty()) {
+        return path.to_path_buf();
+    }
+    if let Some(path) = env.filter(|path| !path.as_os_str().is_empty()) {
+        return path.to_path_buf();
+    }
+    if let Some(parent) = current_exe.and_then(Path::parent) {
+        let sibling = parent.join(core_binary_name());
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(core_binary_name())
+}
+
+/// True for `term-core`'s stale-holder build-id mismatch errors.
+pub fn is_stale_holder_error(error: &str) -> bool {
+    error.contains("holder build") || error.contains("is not current")
+}
+
+/// Connect to the session's core, starting it with `term-core server start`
+/// when nothing is listening yet.
+pub fn connect_or_start_core(
+    paths: &term_core::paths::Paths,
+    core_bin: &Path,
+) -> Result<term_core::platform::Stream, String> {
+    match term_core::platform::connect(&paths.socket) {
+        Ok(stream) => Ok(stream),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+            run_core_command(paths, core_bin, &["server", "start"])?;
+            let start = Instant::now();
+            loop {
+                match term_core::platform::connect(&paths.socket) {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => {
+                        if start.elapsed() >= Duration::from_secs(3) {
+                            return Err(format!("cannot connect to {}: {error}", paths.socket.display()));
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+        Err(error) => Err(format!("cannot connect to {}: {error}", paths.socket.display())),
+    }
+}
+
+/// Restart the core once with `term-core server restart`, keeping live terminals.
+pub fn restart_core(paths: &term_core::paths::Paths, core_bin: &Path) -> Result<(), String> {
+    run_core_command(paths, core_bin, &["server", "restart"])
+}
+
+fn run_core_command(paths: &term_core::paths::Paths, core_bin: &Path, args: &[&str]) -> Result<(), String> {
+    let output = Command::new(core_bin)
+        .args(args)
+        .env("TERM_CORE_SOCKET", &paths.socket)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run {} {}: {error}", core_bin.display(), args.join(" ")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if !stderr.trim().is_empty() { stderr.trim().to_string() } else { stdout.trim().to_string() };
+    Err(format!("{} {} failed ({}): {detail}", core_bin.display(), args.join(" "), output.status))
+}
+
+#[cfg(test)]
+mod core_bin_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_core_bin_prefers_explicit_then_env_then_sibling_over_path() {
+        let root = std::env::temp_dir().join(format!("term-ui-core-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("term");
+        let sibling = bin.join("term-core");
+        std::fs::write(&sibling, b"").unwrap();
+
+        assert_eq!(
+            resolve_core_bin_with(None, None, Some(&exe)),
+            sibling,
+            "sibling term-core next to term wins over PATH"
+        );
+        let explicit = root.join("custom-core");
+        assert_eq!(resolve_core_bin_with(Some(&explicit), Some(&sibling), Some(&exe)), explicit);
+        let env_path = root.join("env-core");
+        assert_eq!(resolve_core_bin_with(None, Some(&env_path), Some(&exe)), env_path);
+
+        let missing = root.join("missing").join("term");
+        assert_eq!(resolve_core_bin_with(None, None, Some(&missing)), PathBuf::from(core_binary_name()));
+        assert!(is_stale_holder_error("no holder: holder build abc is not current for core build def"));
+        assert!(!is_stale_holder_error("cannot connect"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
