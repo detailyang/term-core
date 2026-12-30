@@ -77,6 +77,28 @@ pre-release: check docs-check
     echo "review: README.md and docs/ describe the changes above."
     echo "review: skills/term-core/SKILL.md only says when to use hc; change it only if that changed."
 
+# Cross-build both binaries with cargo-portable and pack the release tarball.
+[unix]
+release-build-target target name:
+    #!/bin/sh
+    set -eu
+    cargo portable build --release --locked --target {{target}} -p term-core -p term-ui
+    rust_target={{target}}
+    rust_target=${rust_target%%.*}
+    dir="target/$rust_target/release"
+    mkdir -p dist
+    sh scripts/package "$dir/term-core" "dist/term-core-{{name}}.tar.gz" "$dir/term"
+
+# Cross-build all release targets locally and write their checksums.
+[unix]
+release-build:
+    #!/bin/sh
+    set -eu
+    just release-build-target x86_64-unknown-linux-musl linux-x86_64
+    just release-build-target aarch64-apple-darwin.13.0 macos-aarch64
+    just release-build-target x86_64-apple-darwin.13.0 macos-x86_64
+    (cd dist && sha256sum term-core-*.tar.gz > SHA256SUMS.txt)
+
 # Bump the version, refresh the schema snapshots, commit. Tags nothing.
 [unix]
 release-prepare version:

@@ -1,0 +1,14 @@
+Disable quirks_memset on Mach-O static builds. Zig's compiler_rt also emits
+_memset, and rust-lld rejects the duplicate symbol in libghostty-vt.a.
+
+--- a/src/quirks_memset.zig
++++ b/src/quirks_memset.zig
+@@ -70,7 +70,7 @@
+     const enabled =
+         std.simd.suggestVectorLength(u8) != null and
+         builtin.object_format != .c and
+-        !(linkage == .weak and builtin.object_format == .coff);
++        !(linkage == .weak and (builtin.object_format == .coff or builtin.object_format == .macho));
+ 
+     if (enabled) @export(&memset, .{
+         .name = "memset",

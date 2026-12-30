@@ -1,5 +1,12 @@
 # herdr-core changelog
 
+## [0.2.0] - 2026-12-31
+
+### New
+- **Rebranded fork from `herdr-core` to `term-core`** with an isolated runtime.
+- **Added `term` (`term-ui`)**, a multi-workspace split-pane TUI with a generic Local Bus client and auto-start.
+- **Added `cargo-portable` cross-compilation and a GitHub Releases pipeline** for `linux-x86_64`, `macos-aarch64`, and `macos-x86_64`, bundling both `term-core` and `term`.
+
 ## [0.1.23] - 2026-12-01
 
 ### New

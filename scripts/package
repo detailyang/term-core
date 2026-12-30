@@ -1,11 +1,12 @@
 #!/bin/sh
-# Package a built Unix binary with its redistribution notices.
+# Package built Unix binaries with their redistribution notices.
 set -eu
 export COPYFILE_DISABLE=1
-if [ "$#" -ne 2 ]; then
-    echo "usage: scripts/package <term-core binary> <output.tar.gz>" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    echo "usage: scripts/package <term-core binary> <output.tar.gz> [term binary]" >&2
     exit 2
 fi
+out=$2
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/hc-package.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
@@ -17,10 +18,17 @@ if [ -d "$1/Contents/MacOS" ]; then
 else
     cp "$1" "$work/term-core"
 fi
+if [ "$#" -eq 3 ]; then
+    cp "$3" "$work/term"
+elif [ -f "$(dirname "$1")/term" ]; then
+    cp "$(dirname "$1")/term" "$work/term"
+fi
 cp "$root/LICENSE" "$work/LICENSE"
 cp "$root/crates/term-core/THIRD-PARTY-NOTICES" "$work/THIRD-PARTY-NOTICES"
 if [ -d "$work/Term Core.app" ]; then
-    tar -czf "$2" -C "$work" term-core 'Term Core.app' LICENSE THIRD-PARTY-NOTICES
+    set -- term-core 'Term Core.app' LICENSE THIRD-PARTY-NOTICES
 else
-    tar -czf "$2" -C "$work" term-core LICENSE THIRD-PARTY-NOTICES
+    set -- term-core LICENSE THIRD-PARTY-NOTICES
 fi
+[ -f "$work/term" ] && set -- "$@" term
+tar -czf "$out" -C "$work" "$@"

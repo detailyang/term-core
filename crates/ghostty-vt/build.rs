@@ -89,23 +89,28 @@ fn patched_source(src: &Path, out: &Path) -> PathBuf {
         copy(&path, &dst.join(name));
     }
 
-    let patch = "kitty-upload.patch";
-    println!("cargo:rerun-if-changed={patch}");
-    fs::write(out.join(patch), include_str!("kitty-upload.patch").replace("\r\n", "\n")).unwrap();
-    // Git silently skips paths outside the current subdirectory of a checkout.
+    apply_patch(out, &dst, "kitty-upload.patch", include_str!("kitty-upload.patch"));
+    apply_patch(out, &dst, "macho-memset.patch", include_str!("macho-memset.patch"));
+    dst
+}
+
+fn apply_patch(out: &Path, dst: &Path, name: &str, contents: &str) {
+    println!("cargo:rerun-if-changed={name}");
+    let path = out.join(name);
+    fs::write(&path, contents.replace("\r\n", "\n")).unwrap();
+    // Git silently skips paths outside the current subdirectory of a worktree.
     let result = Command::new("git")
-        .current_dir(&dst)
+        .current_dir(dst)
         .env("GIT_CEILING_DIRECTORIES", out)
         .args(["apply", "--numstat", "--apply", "--ignore-space-change"])
-        .arg(out.join(patch))
+        .arg(path)
         .output()
         .expect("git is required to patch libghostty-vt");
     assert!(
         result.status.success() && !result.stdout.is_empty(),
-        "failed to apply {patch}: {}",
+        "failed to apply {name}: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    dst
 }
 
 fn copy(src: &Path, dst: &Path) {

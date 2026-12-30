@@ -7,7 +7,8 @@ tests building a fake release):
 {version, generation, notes, targets: {"<os>-<arch>": {url, sha256}}}.
 Version from crates/term-core/Cargo.toml, generation from api.rs; the
 notes line from $NOTES, else "term-core <version>". URLs under
-$RELEASES_URL (default https://releases.herdr.dev)/core/<version>/.
+$RELEASES_URL (default https://releases.herdr.dev)/core/<version>/, or
+$RELEASES_ASSET_BASE/<file> when RELEASES_ASSET_BASE is set.
 """
 import hashlib, json, os, pathlib, re, sys
 
@@ -17,11 +18,13 @@ version = re.search(r'^version = "(.+)"', cargo, re.M).group(1)
 api = (root / "crates/term-core/src/api.rs").read_text()
 generation = int(re.search(r"pub const GENERATION: u32 = (\d+);", api).group(1))
 base = os.environ.get("RELEASES_URL", "https://releases.herdr.dev").rstrip("/")
+asset_base = os.environ.get("RELEASES_ASSET_BASE", "").rstrip("/")
 
 targets = {}
 for f in sorted([*pathlib.Path(sys.argv[1]).glob("term-core-*.tar.gz"), *pathlib.Path(sys.argv[1]).glob("term-core-*.zip")]):
     name = f.name.removeprefix("term-core-").removesuffix(".tar.gz").removesuffix(".zip")
-    targets[name] = {"url": f"{base}/core/{version}/{f.name}", "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+    url = f"{asset_base}/{f.name}" if asset_base else f"{base}/core/{version}/{f.name}"
+    targets[name] = {"url": url, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
 if not targets:
     sys.exit(f"manifest: no term-core-*.tar.gz or .zip in {sys.argv[1]}")
 
